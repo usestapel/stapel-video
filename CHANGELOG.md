@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.2] — 2026-12-02
+
+Contract artifacts regenerated under stapel-core 0.100.0; floor raised. The
+participants list reads the pagination page state through core's public
+`has_next` / `has_prev` instead of the private attributes.
+
 ## [0.14.1] — 2026-11-20
 
 Patch. No migration. Requires stapel-core 0.99.3.

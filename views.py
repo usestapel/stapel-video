@@ -306,9 +306,9 @@ class RoomParticipantsView(SerializerSeamMixin, APIView):
         next_anchor = None
         prev_anchor = None
         if paginator._items:
-            if paginator._has_next:
+            if paginator.has_next:
                 next_anchor = paginator._items[-1].joined_at.isoformat()
-            if paginator._has_prev:
+            if paginator.has_prev:
                 prev_anchor = paginator._items[0].joined_at.isoformat()
         response_cls = self.get_response_serializer_class()
         return StapelResponse(
@@ -317,8 +317,8 @@ class RoomParticipantsView(SerializerSeamMixin, APIView):
                     items=items,
                     next_anchor=next_anchor,
                     prev_anchor=prev_anchor,
-                    has_next=paginator._has_next,
-                    has_prev=paginator._has_prev,
+                    has_next=paginator.has_next,
+                    has_prev=paginator.has_prev,
                     count=len(items),
                 )
             )
