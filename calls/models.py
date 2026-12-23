@@ -91,6 +91,9 @@ class CallEndReason(models.TextChoices):
         MAX_DURATION: the call hit ``CALL_MAX_DURATION_SECONDS``. A call
             nobody ever hangs up is otherwise metered forever.
         PROVIDER_ERROR: the room or the grant could not be created.
+        GLARE: two calls sharing a person rang at the same time and this one
+            did not stand. The earlier ring wins (``started_at``, then the
+            lower id), so both ends agree on which call is left.
     """
 
     HANGUP = "hangup", "Hung up"
@@ -101,6 +104,7 @@ class CallEndReason(models.TextChoices):
     RECONCILED = "reconciled", "Reconciled by the sweeper"
     MAX_DURATION = "max_duration", "Maximum duration reached"
     PROVIDER_ERROR = "provider_error", "The video backend refused"
+    GLARE = "glare", "Gave way to a call placed at the same time"
 
 
 class CallMedia(models.TextChoices):
@@ -183,6 +187,30 @@ class Call(models.Model):
     answered_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
 
+    #: The caller's own idempotency key for ``POST /calls``. NULL when the
+    #: client sent none, which is what keeps the constraint below partial.
+    client_call_id = models.CharField(max_length=64, null=True, blank=True)
+
+    #: When the callee was rung: the frame sent, and the push taken by the bus
+    #: or not wanted.
+    #: NULL on a ringing call means the request that placed it did not get that
+    #: far, and a repeat with the same ``client_call_id`` finishes the job.
+    rung_at = models.DateTimeField(null=True, blank=True)
+
+    #: The ``client_session_id`` that accepted the call. What tells a retried
+    #: accept (same device, lost response) from a second device answering a
+    #: call that is already answered. NULL when the client sent none.
+    answered_session = models.CharField(max_length=255, null=True, blank=True)
+
+    #: The start of the open reconnect window: when the media room was last
+    #: reported short of a party. NULL while both are there. The call ends
+    #: when ``CALL_RECONNECT_GRACE_SECONDS`` pass and the room is still short.
+    peer_left_at = models.DateTimeField(null=True, blank=True)
+    #: The ``CallEndReason`` the call takes if that window closes on it:
+    #: ``remote_left`` when the media server reported the departure,
+    #: ``reconciled`` when the sweeper noticed it.
+    peer_left_reason = models.CharField(max_length=16, null=True, blank=True)
+
     class Meta:
         app_label = "video"
         ordering = ["-started_at"]
@@ -202,6 +230,13 @@ class Call(models.Model):
                 fields=["callee"],
                 condition=Q(state__in=("ringing", "accepted")),
                 name="video_call_one_live_as_callee",
+            ),
+            # One row per client key, per caller: a retried POST /calls finds
+            # the first call instead of placing a second.
+            models.UniqueConstraint(
+                fields=["caller", "client_call_id"],
+                condition=Q(client_call_id__isnull=False),
+                name="video_call_uniq_client_id",
             ),
             # A call to oneself is not a call. Checked here as well as in the
             # serializer because the serializer is a seam a host may swap.

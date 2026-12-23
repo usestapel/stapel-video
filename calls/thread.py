@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import logging
 
-from .models import CallState
+from .models import CallEndReason, CallState
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +38,8 @@ MARKER_MISSED = "video.call.missed"
 MARKER_DECLINED = "video.call.declined"
 
 #: Which finished states earn a line. ``failed`` deliberately earns none: the
-#: callee was never told the call existed, and the caller was told by the 503
-#: — a thread line about it would be the first either party heard of a call
-#: that never happened.
+#: caller was told by the 503, and to the callee it is a call that at most
+#: flashed on a screen and never happened.
 _MARKERS = {
     CallState.ENDED: MARKER_ENDED,
     CallState.MISSED: MARKER_MISSED,
@@ -49,7 +48,13 @@ _MARKERS = {
 
 
 def call_body(call) -> str:
-    """The message body for a finished call, or "" when it deserves none."""
+    """The message body for a finished call, or "" when it deserves none.
+
+    A call that gave way to a simultaneous one gets none: the call that stood
+    writes the line for both.
+    """
+    if call.end_reason == CallEndReason.GLARE:
+        return ""
     marker = _MARKERS.get(call.state)
     if marker is None:
         return ""

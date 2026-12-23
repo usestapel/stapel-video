@@ -17,16 +17,17 @@ deployment declares them; an unregistered type is logged and dropped by the
 consumer, which is why the names are constants here and repeated in the
 fleet's settings rather than being spelled twice by hand.
 
-**The ring push is gated on the callee NOT being live** (0.11.1). The gap this
-module named in 0.11.0 — nothing in the fleet answers "does this user have a
-live realtime session" — was closed by stapel-realtime 0.2.0's
-``realtime.is_live``, and the gate is asked here rather than reimplemented:
-only the process holding the socket knows the answer, which is exactly why it
-is a comm Function and not an import.
+**The ring push skips a callee who is live, unless the host says otherwise.**
+``realtime.is_live`` answers "is this person watching anything at all", and it
+is a comm Function because only the process holding the socket knows. It counts
+every device of the person together, so one open desktop tab silences the phone
+as well. ``CALL_NOTIFY_WHEN_LIVE = True`` pushes on every ring instead and asks
+nobody.
 
-The gate is asked with no ``family``, deliberately: the question is "is this
-person watching anything at all", because a browser open on any page of the
-app is a browser that will draw the incoming-call overlay.
+**A push cannot be withdrawn.** stapel-notifications has no cancel, so a ring
+that ends early is followed by ``call.missed`` rather than taken back. Both
+types carry ``call_id`` and ``expires_at``, which is what a client needs to
+drop a ring that is over.
 
 **Every uncertainty pushes.** No such Function in this deployment, no route to
 it, an exception, a malformed answer — all of them fall through to the
@@ -47,23 +48,48 @@ logger = logging.getLogger(__name__)
 #: the consumer with a log line, never delivered as a generic message.
 TYPE_INCOMING = "call.incoming"
 
-#: Notification type for a call that rang out unanswered.
+#: Notification type for a call that ended unanswered without the callee
+#: refusing it: it rang out, or the caller gave up.
 TYPE_MISSED = "call.missed"
 
 
 def notify_incoming(call) -> bool:
-    """Push "X is calling you" to the callee's devices, unless they are watching.
+    """Push "X is calling you" to the callee's devices, unless they are watching
+    and ``CALL_NOTIFY_WHEN_LIVE`` is off.
 
     Returns whether a push was requested — False both for a suppressed one and
-    for a send the bus refused, because the caller (:func:`_ring`) does
-    nothing with either and a call is not held up by its own courtesies.
+    for a send the bus refused. :func:`push_ring` tells the two apart.
     """
-    if _callee_is_live(call):
+    return _push_wanted(call) and _request(TYPE_INCOMING, call)
+
+
+def push_ring(call) -> bool:
+    """:func:`notify_incoming`, answering whether the ring is taken care of:
+    the bus took the push, or none was wanted.
+
+    Presence may take its time to answer, so whether the call still rings is
+    looked up after it.
+    """
+    from .models import Call, CallState
+
+    if not _push_wanted(call):
+        return True
+    if not Call.objects.filter(
+        pk=call.pk, state=CallState.RINGING, rung_at__isnull=True
+    ).exists():
+        return True
+    return _request(TYPE_INCOMING, call)
+
+
+def _push_wanted(call) -> bool:
+    from ..conf import video_settings
+
+    if not video_settings.CALL_NOTIFY_WHEN_LIVE and _callee_is_live(call):
         logger.debug(
             "video: call %s rings a live callee, skipping the push", call.id
         )
         return False
-    return _request(TYPE_INCOMING, call)
+    return True
 
 
 def notify_missed(call) -> bool:
@@ -113,19 +139,72 @@ def _callee_is_live(call) -> bool:
 def _request(notification_type: str, call) -> bool:
     from stapel_core.notifications import request_notification
 
+    # A ring may be asked for more than once (see services._ring).
+    options = {"dedup_key": str(call.id)} if notification_type == TYPE_INCOMING else {}
+
     return bool(
         request_notification(
             notification_type,
             user_id=str(call.callee_id),
-            variables={
-                "call_id": str(call.id),
-                "caller_id": str(call.caller_id),
-                "caller_name": _caller_name(call),
-                "thread_key": call.thread_key,
-                "media": call.media,
-            },
+            variables=_variables(notification_type, call),
+            **options,
         )
     )
+
+
+def _variables(notification_type: str, call) -> dict:
+    """What a template and a device get to know about the call.
+
+    ``expires_at`` is the ring's own deadline on both types. Where the host
+    set ``CALL_INCOMING_URL`` the ring also carries its link, twice:
+    ``push_url`` is the name stapel-notifications turns into the device's
+    ``data.url``, ``url`` is for templates. The outcome fields are on
+    ``call.missed`` only.
+    """
+    from .services import ring_deadline
+
+    variables = {
+        "call_id": str(call.id),
+        "caller_id": str(call.caller_id),
+        "caller_name": _caller_name(call),
+        "thread_key": call.thread_key,
+        "media": call.media,
+        "expires_at": ring_deadline(call).isoformat(),
+    }
+    if notification_type == TYPE_INCOMING:
+        url = incoming_url(call)
+        if url:
+            variables.update(push_url=url, url=url)
+    else:
+        variables.update(state=call.state, end_reason=call.end_reason)
+    return variables
+
+
+def incoming_url(call) -> str:
+    """The incoming-call screen's address, from ``CALL_INCOMING_URL``.
+
+    "" when the setting is empty or unusable: a push without a link still
+    rings, a push that was never sent does not.
+    """
+    from urllib.parse import quote
+
+    from ..conf import video_settings
+
+    target = video_settings.CALL_INCOMING_URL
+    if not target:
+        return ""
+    try:
+        if callable(target):
+            return str(target(call) or "")
+        return str(target).format(
+            call_id=quote(str(call.id), safe=""),
+            caller_id=quote(str(call.caller_id), safe=""),
+            thread_key=quote(call.thread_key, safe=""),
+            media=quote(call.media, safe=""),
+        )
+    except Exception:
+        logger.exception("video: CALL_INCOMING_URL is not usable; pushing without a link")
+        return ""
 
 
 def _caller_name(call) -> str:
@@ -145,4 +224,4 @@ def _caller_name(call) -> str:
         return ""
 
 
-__all__ = ["TYPE_INCOMING", "TYPE_MISSED", "notify_incoming", "notify_missed"]
+__all__ = ["TYPE_INCOMING", "TYPE_MISSED", "incoming_url", "notify_incoming", "notify_missed", "push_ring"]

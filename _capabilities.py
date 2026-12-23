@@ -7,9 +7,10 @@ from stapel_tools.capabilities import axis_group_rules, run_capabilities_cli
 #: key is an extension seam (SCOPE_PROVIDER, CALL_AUTHORIZER — dotted paths) or
 #: a tuning knob (LiveKit credentials, sweep cadences, egress store).
 #:
-#: The four call keys added in 0.11.0 are axes and not knobs because each one
-#: is visible to the two people on the call: how long their phone rings, how
-#: long a call may run, whether it reaches them out of the app at all, and who
+#: The call keys here are axes and not knobs because each one is visible to the
+#: two people on the call: how long their phone rings, how long a call may run,
+#: how long a dropped connection has to come back, whether it reaches them out
+#: of the app at all, whether it does so while another device is open, and who
 #: is allowed to reach them. CALL_AUTHORIZER is both — an axis (a product
 #: decision about reachability) and a seam (a dotted path), and it is listed in
 #: both sections for that reason rather than being filed under whichever one
@@ -20,7 +21,9 @@ _AXES = {
     "DEFAULT_ADMIT_REQUIRED",
     "CALL_RING_TIMEOUT_SECONDS",
     "CALL_MAX_DURATION_SECONDS",
+    "CALL_RECONNECT_GRACE_SECONDS",
     "CALL_NOTIFY_ON_RING",
+    "CALL_NOTIFY_WHEN_LIVE",
     "CALL_AUTHORIZER",
 }
 
@@ -46,7 +49,9 @@ def main(argv=None):
                 "DEFAULT_ADMIT_REQUIRED": "video.admission",
                 "CALL_RING_TIMEOUT_SECONDS": "video.calls",
                 "CALL_MAX_DURATION_SECONDS": "video.calls",
+                "CALL_RECONNECT_GRACE_SECONDS": "video.calls",
                 "CALL_NOTIFY_ON_RING": "video.calls",
+                "CALL_NOTIFY_WHEN_LIVE": "video.calls",
                 "CALL_AUTHORIZER": "video.calls",
             }
         ),

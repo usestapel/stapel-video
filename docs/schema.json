@@ -8,7 +8,7 @@
     "/video/api/v1/calls": {
       "post": {
         "operationId": "video_api_v1_calls_create",
-        "description": "``POST /video/api/v1/calls`` — ring somebody.\n\nAnswers the CALLER's token. The callee's is minted by ``accept`` and\nnever travels on the ring frame.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "``POST /video/api/v1/calls`` — ring somebody.\n\nAnswers the CALLER's token. The callee's is minted by ``accept`` and\nnever travels on the ring frame.\n\nWith a ``client_call_id`` the request is idempotent: a repeat answers the\ncall the first one placed, with a fresh token while it is live, and rings\nit if the first attempt never did. After a 503 the same key places the\ncall anew. A key whose call gave way to a simultaneous one answers 409\nbusy, and one that comes back with another callee, thread or media 409\n``video_call_key_reused``; both take a new key.\n\n``token`` and ``url`` are empty when the call is already over.\n\n**Permissions:** `IsAuthenticated`",
         "tags": [
           "Video"
         ],
@@ -91,7 +91,7 @@
     "/video/api/v1/calls/{call_id}/accept": {
       "post": {
         "operationId": "video_api_v1_calls_accept_create",
-        "description": "``POST /calls/{id}/accept`` — the callee picks up, and gets a token.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "``POST /calls/{id}/accept`` — the callee picks up, and gets a token.\n\nA retry-safe accept requires a ``client_session_id``: repeated with the\nsame one it returns 200 with a fresh token. Any other accept of an\nanswered call is 409 ``video_call_state``; a client that sent no session\nand lost the response reads the call and posts to ``/token``. 503 leaves\nthe call ringing, so accepting again may succeed.\n\n**Permissions:** `IsAuthenticated`",
         "parameters": [
           {
             "in": "path",
@@ -147,7 +147,7 @@
     "/video/api/v1/calls/{call_id}/decline": {
       "post": {
         "operationId": "video_api_v1_calls_decline_create",
-        "description": "``POST /calls/{id}/decline`` — the callee says no.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "``POST /calls/{id}/decline`` — the callee says no.\n\nRepeating it, or declining a call that is already over, returns 200 with\nthe call as it stands. Declining an accepted call is 409.\n\n**Permissions:** `IsAuthenticated`",
         "parameters": [
           {
             "in": "path",
@@ -162,6 +162,25 @@
         "tags": [
           "Video"
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallSessionRequest"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/CallSessionRequest"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/CallSessionRequest"
+              }
+            }
+          }
+        },
         "security": [
           {
             "JWTCookieAuth": []
@@ -184,7 +203,7 @@
     "/video/api/v1/calls/{call_id}/hangup": {
       "post": {
         "operationId": "video_api_v1_calls_hangup_create",
-        "description": "``POST /calls/{id}/hangup`` — either party ends it.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "``POST /calls/{id}/hangup`` — either party ends it, at once.\n\nHanging up a call that is already over returns 200 with the call as it\nstands.\n\n**Permissions:** `IsAuthenticated`",
         "parameters": [
           {
             "in": "path",
@@ -221,7 +240,7 @@
     "/video/api/v1/calls/{call_id}/token": {
       "post": {
         "operationId": "video_api_v1_calls_token_create",
-        "description": "``POST /calls/{id}/token`` — a fresh credential for a call in progress.\n\nA media token is presented AGAIN on every full reconnect and nothing\nre-mints it automatically, so without this endpoint the token's TTL is a\nhard ceiling on coming back from a tunnel — and the failure looks like a\nnetwork fault rather than an expiry. Live calls only: re-minting a grant\nfor a call that is over would hand out a key to a room nobody is in.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "``POST /calls/{id}/token`` — a fresh credential for a call in progress.\n\nA media token is presented AGAIN on every full reconnect and nothing\nre-mints it automatically, so without this endpoint the token's TTL is a\nhard ceiling on coming back from a tunnel — and the failure looks like a\nnetwork fault rather than an expiry. Live calls only: re-minting a grant\nfor a call that is over would hand out a key to a room nobody is in.\n\nThe callee of a call that is still ringing gets 409\n``video_call_not_accepted``: their first token comes from ``accept``. The\ncaller already holds one from ``POST /calls`` and may renew it.\n\n**Permissions:** `IsAuthenticated`",
         "parameters": [
           {
             "in": "path",
@@ -751,7 +770,13 @@
           "client_session_id": {
             "type": "string",
             "nullable": true,
-            "description": "A stable per-browser id, exactly as on"
+            "description": "Unique per tab and device, never shared by two tabs"
+          },
+          "client_call_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "The client's own idempotency key for this call, unique",
+            "maxLength": 64
           }
         },
         "required": [
@@ -832,12 +857,12 @@
       },
       "CallSessionRequest": {
         "type": "object",
-        "description": "Accept a call, or re-mint its token.",
+        "description": "Accept or decline a call, or re-mint its token.",
         "properties": {
           "client_session_id": {
             "type": "string",
             "nullable": true,
-            "description": "See ``CallCreateRequest``"
+            "description": "Unique per tab and device, never shared by two tabs"
           }
         }
       },

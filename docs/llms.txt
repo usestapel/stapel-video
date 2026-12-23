@@ -2,7 +2,7 @@
 
 Video calls: rooms with shareable join codes, an access-level admission model (public / scope-trusted / restricted lobby) with a realtime waiting room over WebSockets, host admit/deny controls, join-token minting through a pluggable video-provider seam (LiveKit by default), a recording-egress seam (start/stop + a video.egress_ended event) that integrates with stapel-recordings by event and never by import, and a presence meter — per-connection spans fed by the media server's own join/leave webhooks, reconciled by a sweeper so a crashed client cannot bill forever, and read back as unioned presence time and a co-presence matrix for whatever prices them, partitioned by an opaque scope_key carried on the join grant so a workspace administrator can read their own people's monthly call time behind their own mandate.
 
-Contract: axes 7 · surface 45 · extension points 16 · operations 15 · error codes 59.
+Contract: axes 9 · surface 49 · extension points 17 · operations 15 · error codes 61.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Configuration axes — what a product switches on
@@ -13,6 +13,10 @@ Settings keys; `default` is what you get by saying nothing. Turning an axis off 
   A hard stop on a call nobody hangs up — two phones face down on two tables (two hours by default). The media server's own idle timeout never fires for it, because the room is not empty; without this the call is metered for as long as both browsers stay open.
 - CALL_NOTIFY_ON_RING [bool, default true] — Whether an incoming call also sends a push notification
   On by default. The in-app socket only reaches a browser that is open, and the case a calling feature exists for is a phone in a pocket — so a ring also asks the notifications service for a push. Turn it off for a deployment that wants calls to be a foreground-only feature. A MISSED call is notified either way.
+- CALL_NOTIFY_WHEN_LIVE [bool, default false] — Whether the phone rings while another device is open
+  Off by default: somebody with the app open anywhere gets the in-app ring and no push, so a forgotten desktop tab keeps their phone silent. Turn it on and every ring also asks for a push, at the price of a notification beside a call screen that is already ringing.
+- CALL_RECONNECT_GRACE_SECONDS [enum, default 0] — How long a dropped call waits for the person to come back
+  Seconds an answered 1:1 call survives one side's connection dropping. Zero by default: the call ends at once. Around 20 is recommended for mobile clients, enough for a page reload or a switch between networks. The price is that the other person looks at a frozen picture, and both look busy to anybody else calling, until the wait is over. Hanging up always ends the call at once.
 - CALL_RING_TIMEOUT_SECONDS [enum, default 45] — How long a 1:1 call rings before it is missed
   The product's patience, in seconds (45 by default). It is visible to both people: the caller's screen counts down against this exact deadline, and past it the call becomes a missed call with a notification and a line in the conversation. Shorter feels brusque; longer leaves a caller staring at a ring nobody is going to answer.
 - DEFAULT_ACCESS_LEVEL [enum, default "restricted"] — How open new rooms are by default
@@ -26,20 +30,20 @@ Settings keys; `default` is what you get by saying nothing. Turning an axis off 
 This is the answer to "does Stapel already have something for X?". `instead of` names the outside symbol this one displaces.
 ### gate_function
 - accept_call — stapel_video.calls.services.accept_call
-  The callee's yes, as one operation: re-checks that neither party got onto another call while it rang, moves ringing->accepted under a conditional update, mints the CALLEE's grant and tells the caller. The callee's token exists nowhere before this — it is deliberately absent from the ring frame — so a product that flips the state itself has admitted somebody with no credential.
+  The callee's yes, as one operation: decides under lock that neither party is on another call and which of two simultaneous rings stands, moves ringing->accepted, mints the CALLEE's grant, and tells the caller and the callee's other devices. Repeatable only with the client_session_id that answered. The callee's token exists nowhere before this, so a product that flips the state itself has admitted somebody with no credential.
 - admit_participant — stapel_video.services.admit_participant
   The host's yes, as one operation: flips a waiting participant to admitted, mints that guest's join token and pushes lobby.admitted to the room group. A custom host console or moderation bot calls this instead of writing RoomParticipant.status itself — a bare status write admits nobody, because no token is issued and the waiting client is never told.
 - backfill_scope_keys — stapel_video.presence.backfill_scope_keys
   Stamp scope_key onto spans recorded before the grant carried one, using a host callable room_key -> scope_key|None (the management command video_backfill_scope is its CLI). Idempotent because the population is defined as scope_key IS NULL, so a crashed run resumes and a second run is a no-op — an UPDATE written by hand is neither.
 - close_from_room — stapel_video.calls.services.close_from_room
-  End whatever call lives in a media room, by room name — the one door the three independent witnesses of an ending share (the participant_left webhook, room_finished, and the reconciler). Idempotent by construction, so the second witness to arrive changes nothing rather than restating the duration.
+  End whatever call lives in a media room, by room name — the one door the witnesses of an ending share (room_finished, a reconnect window that ran out, the reconciler). Idempotent by construction, so the second witness to arrive changes nothing rather than restating the duration.
 - close_span — stapel_video.presence.close_span
   instead of: stapel_video.models.ParticipantSpan.save
   End one open span, clamped to be no earlier than its start. A conditional update, so an already-closed span stands and two racing closers resolve to the first — append-only enforced by the database, not by every caller remembering it.
 - close_spans_explicitly — stapel_video.presence.close_spans_explicitly
   The host's leave button and kick path: close what this person still has open in this room. Deliberately weak — never reopens or re-dates, so a grace-window policy stays a product policy and a return opens a new span.
 - decline_call — stapel_video.calls.services.decline_call
-  The callee's no. Terminal, and it tells the caller and writes the thread line; a bare state write does neither, and the caller's screen keeps ringing.
+  The callee's no. Terminal and repeatable; it tells the caller and the callee's other devices and writes the thread line. A bare state write does none of it, and the screens keep ringing.
 - deny_participant — stapel_video.services.deny_participant
   The host's no, and it is sticky: a denied guest's re-join stays denied rather than returning to the lobby, and lobby.denied goes out to the room group. Call it instead of deleting the participant row — a deleted row comes back as a fresh WAITING arrival on the next join, which is a knock the host has to answer again.
 - expire_call — stapel_video.calls.services.expire_call
@@ -52,10 +56,14 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   instead of: livekit.api.WebhookReceiver
   Verify a provider webhook's signature, decode it to a normalized dict and emit video.egress_ended when a recording finished. The shipped ingress view is its only caller in a normal mount; a host that terminates provider webhooks at its own edge (an existing /webhooks router, a queue worker) must feed the raw body and Authorization header through this rather than re-implement verification — an unverified body is an open door into the recording pipeline. A bad signature raises VideoProviderError, which the shipped view maps to a 400.
 - hangup_call — stapel_video.calls.services.hangup_call
-  Either party ends the call, from either live state. Records the duration once (answered_at -> ended_at), frames both screens and writes the thread line. A caller who hangs up mid-ring ends the call rather than missing it — somebody was there and stopped waiting, which is a different fact from nobody answering.
+  Either party ends the call at once, from either live state; repeating it returns the row. Records the duration once (answered_at -> ended_at), frames both screens, writes the thread line, and when the caller gives up mid-ring asks for the callee's call.missed notification. A bare state write leaves the callee's phone ringing.
 - join_room — stapel_video.services.join_room
   instead of: livekit.api.AccessToken, stapel_video.providers.VideoProvider.mint_join_token
   THE admission decision: resolves a user against the room's access level and lobby switch into admitted (with a freshly minted join token), waiting (the lobby event goes out to the host's clients) or a sticky denied. Every path that puts a user into a call goes through this — minting a token straight off the provider hands out a media credential that no access level, no host denial and no waiting room ever saw.
+- note_departure — stapel_video.calls.services.note_departure
+  A party's media connection dropped: end the answered call, or open its reconnect window when CALL_RECONNECT_GRACE_SECONDS is set. A ringing call is left alone. Call it from a custom participant_left handler instead of close_from_room, which would end a ring.
+- note_return — stapel_video.calls.services.note_return
+  A connection joined the media room: close the reconnect window if the roster has both parties again. Call it from a custom participant_joined handler.
 - notify_lobby — stapel_video.realtime.notify_lobby
   instead of: channels.layers.get_channel_layer, stapel_core.comm.signal
   Signal one of the three lobby facts (lobby.waiting / lobby.admitted / lobby.denied) to whoever is watching a room — the one call for reaching those clients, instead of taking the channel layer or the wire envelope into your own hands. It emits through stapel-core's signal(), so the frame is the fleet's v1 envelope and delivery waits for the transaction to commit. Note what it deliberately does NOT do: with no SIGNAL_TRANSPORT configured it returns silently. A feature that must not fail quietly (a host kick, a room PIN) pairs it with a visible fallback; a silent no-op here is exactly how such a feature spends a day in production doing nothing.
@@ -112,6 +120,10 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   Unioned presence seconds for one person or one room over a window, in-process — the same computation video.presence.aggregate exposes on the bus, without the round trip. Summing span durations yourself double-counts anybody on two devices.
 - recent_months — stapel_video.presence.recent_months
   The last N month labels in a zone, newest first — the bucket list a month selector renders. Deriving it from timedelta(days=30) drifts a month out of place twice a year.
+- reconnect_grace_seconds — stapel_video.calls.services.reconnect_grace_seconds
+  CALL_RECONNECT_GRACE_SECONDS as a number, where 0 is a real answer (end on the departure) and not a request for the default.
+- ring_deadline — stapel_video.calls.services.ring_deadline
+  The instant a call stops ringing. The API field, the ring frame, the push and the expiry all read it here; computing started_at plus a timeout elsewhere is a second clock.
 - spans_export — stapel_video.presence.spans_export
   The cursor-paged raw-span snapshot ({rows, cursor, total}) behind video.presence.spans_export. Keyset paging over (joined_at, id) is what lets a full walk finish exactly once while the sweeper is still closing rows.
 - start_egress — stapel_video.services.start_egress
@@ -129,6 +141,8 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 ## Extension points — what a product replaces, fork-free
 - CALL_AUTHORIZER [dotted_path]
   Swap the rule for who may ring whom. The default reads conversation membership through CALL_PARTICIPANTS_FUNCTION (a comm Function NAME, not an import) and refuses everything it cannot verify; a deployment with no conversation layer points this at its own callable rather than getting an open default.
+- CALL_INCOMING_URL [setting]
+  Where a tap on the incoming-call push leads: a format string over {call_id}, {caller_id}, {thread_key} and {media}, such as `/calls/{call_id}`, or a callable taking the call. Sent as the `push_url` variable, which stapel-notifications turns into the device's `data.url`. Empty by default, which sends no link and leaves the one declared on the notification type in force.
 - CALL_PRESENCE_FUNCTION [comm_function]
   The comm Function asked "is this person watching right now" before the incoming-call push — `realtime.is_live` (stapel-realtime 0.2.0) by default, so a browser already showing the ring overlay does not also buzz the phone in the same hand. A NAME because only the process holding the socket knows the answer. Unreachable, erroring or empty pushes unconditionally: an unheard call costs more than a redundant banner.
 - CALL_THREAD_MESSAGE_FUNCTION [comm_function]
@@ -186,7 +200,7 @@ Paths are relative to `/video/api/v1/`.
 - GET /scopes/{scope_key}/usage/ — video_api_v1_scopes_usage_retrieve
 - POST /webhook — video_api_v1_webhook_create
 
-## Error codes (59) — the StapelError envelope
+## Error codes (61) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.bad_request [400] fix_input
 - error.400.captcha_invalid [400] retry
@@ -235,6 +249,8 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.408.request_timeout [408] retry
 - error.409.conflict [409] fix_input
 - error.409.video_call_busy [409] fix_input
+- error.409.video_call_key_reused [409] fix_input
+- error.409.video_call_not_accepted [409] fix_input
 - error.409.video_call_state [409] fix_input
 - error.410.gone [410] retry
 - error.413.payload_too_large [413] retry

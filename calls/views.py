@@ -22,6 +22,8 @@ from ..errors import (
     ERR_403_CALL_NOT_ALLOWED,
     ERR_404_CALL_NOT_FOUND,
     ERR_409_CALL_BUSY,
+    ERR_409_CALL_KEY_REUSED,
+    ERR_409_CALL_NOT_ACCEPTED,
     ERR_409_CALL_STATE,
     ERR_503_CALL_PROVIDER,
 )
@@ -76,14 +78,7 @@ def _expires_at(call) -> str | None:
     """
     if call.state != CallState.RINGING or not call.started_at:
         return None
-    from datetime import timedelta
-
-    from ..conf import video_settings
-
-    return (
-        call.started_at
-        + timedelta(seconds=int(video_settings.CALL_RING_TIMEOUT_SECONDS or 45))
-    ).isoformat()
+    return services.ring_deadline(call).isoformat()
 
 
 # ── Views ────────────────────────────────────────────────────────────────
@@ -95,6 +90,15 @@ class CallListCreateView(SerializerSeamMixin, APIView):
 
     Answers the CALLER's token. The callee's is minted by ``accept`` and
     never travels on the ring frame.
+
+    With a ``client_call_id`` the request is idempotent: a repeat answers the
+    call the first one placed, with a fresh token while it is live, and rings
+    it if the first attempt never did. After a 503 the same key places the
+    call anew. A key whose call gave way to a simultaneous one answers 409
+    busy, and one that comes back with another callee, thread or media 409
+    ``video_call_key_reused``; both take a new key.
+
+    ``token`` and ``url`` are empty when the call is already over.
     """
 
     permission_classes = [permissions.IsAuthenticated]
@@ -117,6 +121,7 @@ class CallListCreateView(SerializerSeamMixin, APIView):
                 thread_key=data.thread_key or "",
                 media=data.media or "video",
                 client_session_id=data.client_session_id,
+                client_call_id=data.client_call_id,
             )
         except services.InvalidCallee:
             return StapelErrorResponse(400, ERR_400_INVALID_CALLEE)
@@ -124,13 +129,15 @@ class CallListCreateView(SerializerSeamMixin, APIView):
             return StapelErrorResponse(403, ERR_403_CALL_NOT_ALLOWED)
         except services.CallBusy:
             return StapelErrorResponse(409, ERR_409_CALL_BUSY)
+        except services.CallKeyReused:
+            return StapelErrorResponse(409, ERR_409_CALL_KEY_REUSED)
         except services.CallProviderUnavailable:
             return StapelErrorResponse(503, ERR_503_CALL_PROVIDER)
         response_cls = self.get_response_serializer_class()
         return StapelResponse(
             response_cls(CallTokenResponse(
                 call=call_to_dto(call), token=token, url=url,
-                ice_servers=ice_servers_for(request.user.pk),
+                ice_servers=ice_servers_for(request.user.pk) if token else [],
             )),
             status=status.HTTP_201_CREATED,
         )
@@ -195,7 +202,14 @@ class CallDetailView(_CallActionView):
 
 @extend_schema(tags=["Video"])
 class CallAcceptView(_CallActionView):
-    """``POST /calls/{id}/accept`` — the callee picks up, and gets a token."""
+    """``POST /calls/{id}/accept`` — the callee picks up, and gets a token.
+
+    A retry-safe accept requires a ``client_session_id``: repeated with the
+    same one it returns 200 with a fresh token. Any other accept of an
+    answered call is 409 ``video_call_state``; a client that sent no session
+    and lost the response reads the call and posts to ``/token``. 503 leaves
+    the call ringing, so accepting again may succeed.
+    """
 
     request_serializer_class = CallSessionRequestSerializer
     response_serializer_class = CallTokenResponseSerializer
@@ -222,6 +236,8 @@ class CallAcceptView(_CallActionView):
             return StapelErrorResponse(409, ERR_409_CALL_BUSY)
         except services.InvalidCallState:
             return StapelErrorResponse(409, ERR_409_CALL_STATE)
+        except services.CallProviderUnavailable:
+            return StapelErrorResponse(503, ERR_503_CALL_PROVIDER)
         response_cls = self.get_response_serializer_class()
         return StapelResponse(
             response_cls(CallTokenResponse(
@@ -233,17 +249,27 @@ class CallAcceptView(_CallActionView):
 
 @extend_schema(tags=["Video"])
 class CallDeclineView(_CallActionView):
-    """``POST /calls/{id}/decline`` — the callee says no."""
+    """``POST /calls/{id}/decline`` — the callee says no.
 
+    Repeating it, or declining a call that is already over, returns 200 with
+    the call as it stands. Declining an accepted call is 409.
+    """
+
+    request_serializer_class = CallSessionRequestSerializer
     response_serializer_class = CallResponseSerializer
 
-    @extend_schema(request=None, responses={200: CallResponseSerializer})
+    @extend_schema(
+        request=CallSessionRequestSerializer,
+        responses={200: CallResponseSerializer},
+    )
     def post(self, request, call_id):  # noqa: R007
         call, err = self._resolve(request, call_id)
         if err is not None:
             return err
         try:
-            call = services.decline_call(call, request.user)
+            call = services.decline_call(
+                call, request.user, self._session_id(request)
+            )
         except services.CallNotAllowed:
             return StapelErrorResponse(403, ERR_403_CALL_NOT_ALLOWED)
         except services.InvalidCallState:
@@ -254,7 +280,11 @@ class CallDeclineView(_CallActionView):
 
 @extend_schema(tags=["Video"])
 class CallHangupView(_CallActionView):
-    """``POST /calls/{id}/hangup`` — either party ends it."""
+    """``POST /calls/{id}/hangup`` — either party ends it, at once.
+
+    Hanging up a call that is already over returns 200 with the call as it
+    stands.
+    """
 
     response_serializer_class = CallResponseSerializer
 
@@ -267,8 +297,6 @@ class CallHangupView(_CallActionView):
             call = services.hangup_call(call, request.user)
         except services.CallNotAllowed:
             return StapelErrorResponse(403, ERR_403_CALL_NOT_ALLOWED)
-        except services.InvalidCallState:
-            return StapelErrorResponse(409, ERR_409_CALL_STATE)
         response_cls = self.get_response_serializer_class()
         return StapelResponse(response_cls(call_to_dto(call)))
 
@@ -282,6 +310,10 @@ class CallTokenView(_CallActionView):
     hard ceiling on coming back from a tunnel — and the failure looks like a
     network fault rather than an expiry. Live calls only: re-minting a grant
     for a call that is over would hand out a key to a room nobody is in.
+
+    The callee of a call that is still ringing gets 409
+    ``video_call_not_accepted``: their first token comes from ``accept``. The
+    caller already holds one from ``POST /calls`` and may renew it.
     """
 
     request_serializer_class = CallSessionRequestSerializer
@@ -295,11 +327,16 @@ class CallTokenView(_CallActionView):
         call, err = self._resolve(request, call_id)
         if err is not None:
             return err
-        if not call.is_live:
+        try:
+            token, url = services.mint_token_for(
+                call, request.user, self._session_id(request), request=request
+            )
+        except services.CallNotAccepted:
+            return StapelErrorResponse(409, ERR_409_CALL_NOT_ACCEPTED)
+        except services.InvalidCallState:
             return StapelErrorResponse(409, ERR_409_CALL_STATE)
-        token, url = services.mint_token_for(
-            call, request.user, self._session_id(request), request=request
-        )
+        except services.CallProviderUnavailable:
+            return StapelErrorResponse(503, ERR_503_CALL_PROVIDER)
         response_cls = self.get_response_serializer_class()
         return StapelResponse(response_cls(MediaTokenResponse(
             token=token, url=url, ice_servers=ice_servers_for(request.user.pk)

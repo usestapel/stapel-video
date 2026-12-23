@@ -106,14 +106,15 @@ def test_the_ring_goes_to_the_callee_and_carries_no_credential(
     assert not any("token" in str(v).lower() for v in payload.values())
 
 
-def test_accept_tells_the_caller(api_client, user, other_user, frames):
+def test_accept_tells_the_caller_and_the_callees_own_devices(api_client, user, other_user, frames):
     call_id = _place(api_client, user, other_user).data["call"]["id"]
     frames.clear()
     _client(api_client, other_user).post(
         reverse("video-call-accept", args=[call_id]), {}, format="json"
     )
     assert [(uid, t) for uid, t, _ in frames] == [
-        (str(user.pk), call_realtime.SIGNAL_ACCEPTED)
+        (str(user.pk), call_realtime.SIGNAL_ACCEPTED),
+        (str(other_user.pk), call_realtime.SIGNAL_ACCEPTED),
     ]
 
 
@@ -244,7 +245,7 @@ def test_a_failing_push_never_breaks_a_call(api_client, user, other_user, settin
     def _boom(*args, **kwargs):
         raise RuntimeError("the bus is down")
 
-    monkeypatch.setattr(notify, "notify_incoming", _boom)
+    monkeypatch.setattr(notify, "push_ring", _boom)
     assert _place(api_client, user, other_user).status_code == 201
 
 

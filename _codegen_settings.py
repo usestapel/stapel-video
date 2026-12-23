@@ -19,6 +19,8 @@ validation the suite needs).
 """
 from __future__ import annotations
 
+from stapel_core.testing import test_database
+
 
 def settings_kwargs(
     *,
@@ -49,6 +51,7 @@ def settings_kwargs(
     else:
         rest_framework = None
 
+    database = test_database()
     kwargs = dict(
         SECRET_KEY="test-secret-key-not-for-production",
         INSTALLED_APPS=[
@@ -71,12 +74,8 @@ def settings_kwargs(
             "stapel_video",
         ],
         AUTH_USER_MODEL="users.User",
-        DATABASES={
-            "default": {
-                "ENGINE": "django.db.backends.sqlite3",
-                "NAME": ":memory:",
-            }
-        },
+        # SQLite in memory, or the server STAPEL_TEST_DATABASE_URL names.
+        DATABASES={"default": database},
         DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
         USE_TZ=True,
         ROOT_URLCONF=root_urlconf,
@@ -112,11 +111,12 @@ def settings_kwargs(
         STAPEL_VIDEO={
             "VIDEO_PROVIDER": "stapel_video.tests.fakeprovider.FakeProvider",
         },
-        # Skip migrations — create tables directly from models.
-        MIGRATION_MODULES={
-            "users": None,
-            "video": None,
-        },
+        # Skip migrations — create tables directly from models. PostgreSQL
+        # checks foreign keys as the tables are created, so there the real
+        # migrations run, in their real order.
+        MIGRATION_MODULES=(
+            {} if "postgresql" in database["ENGINE"] else {"users": None, "video": None}
+        ),
     )
     if rest_framework is not None:
         kwargs["REST_FRAMEWORK"] = rest_framework

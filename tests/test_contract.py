@@ -170,12 +170,15 @@ def test_capabilities_axes():
         "VIDEO_PROVIDER",
         "DEFAULT_ACCESS_LEVEL",
         "DEFAULT_ADMIT_REQUIRED",
-        # 0.11.0 — each of the four is visible to the two people on the call:
-        # how long their phone rings, how long a call may run, whether it
-        # reaches them out of the app at all, and who may reach them.
+        # Each of these is visible to the two people on the call: how long
+        # their phone rings, how long a call may run, how long a dropped
+        # connection has to come back, whether the ring reaches them out of
+        # the app and beside another open device, and who may reach them.
         "CALL_RING_TIMEOUT_SECONDS",
         "CALL_MAX_DURATION_SECONDS",
+        "CALL_RECONNECT_GRACE_SECONDS",
         "CALL_NOTIFY_ON_RING",
+        "CALL_NOTIFY_WHEN_LIVE",
         "CALL_AUTHORIZER",
     }
     assert axes["DEFAULT_ACCESS_LEVEL"]["default"] == "restricted"

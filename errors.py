@@ -30,6 +30,12 @@ ERR_400_INVALID_CALLEE = "error.400.video_call_invalid_callee"
 ERR_403_CALL_NOT_ALLOWED = "error.403.video_call_not_allowed"
 ERR_409_CALL_BUSY = "error.409.video_call_busy"
 ERR_409_CALL_STATE = "error.409.video_call_state"
+#: The callee asked for a media token while the call is still ringing. The
+#: remedy is ``accept``, whose response carries the token.
+ERR_409_CALL_NOT_ACCEPTED = "error.409.video_call_not_accepted"
+#: A ``client_call_id`` that already placed a call came back naming another
+#: callee, thread or media. The remedy is a new key.
+ERR_409_CALL_KEY_REUSED = "error.409.video_call_key_reused"
 ERR_503_CALL_PROVIDER = "error.503.video_call_provider_unavailable"
 
 STAPEL_VIDEO_ERRORS = {
@@ -47,6 +53,8 @@ STAPEL_VIDEO_ERRORS = {
     ERR_403_CALL_NOT_ALLOWED: "You may not call this person",
     ERR_409_CALL_BUSY: "You are already on a call",
     ERR_409_CALL_STATE: "This call is no longer in a state that allows this",
+    ERR_409_CALL_NOT_ACCEPTED: "Accept the call before joining it",
+    ERR_409_CALL_KEY_REUSED: "This client_call_id was already used for a different call",
     ERR_503_CALL_PROVIDER: "The video backend is unavailable right now",
 }
 
@@ -67,6 +75,8 @@ __all__ = [
     "ERR_403_CALL_NOT_ALLOWED",
     "ERR_404_CALL_NOT_FOUND",
     "ERR_409_CALL_BUSY",
+    "ERR_409_CALL_KEY_REUSED",
+    "ERR_409_CALL_NOT_ACCEPTED",
     "ERR_409_CALL_STATE",
     "ERR_503_CALL_PROVIDER",
 ]
