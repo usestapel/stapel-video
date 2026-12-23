@@ -1,0 +1,380 @@
+"""A call belongs to two people: what one of them takes away, and what stays."""
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+from django.urls import reverse
+from django.utils import timezone as dj_timezone
+
+from stapel_video.actions import handle_user_merged
+from stapel_video.calls.models import Call, CallState
+from stapel_video.erasure import erase_subject
+from stapel_video.gdpr import VideoGDPRProvider
+from stapel_video.models import ParticipantSpan, ParticipantStatus, Room, RoomParticipant
+from stapel_video.presence import (
+    handle_participant_joined,
+    handle_participant_left,
+    open_span,
+    sweep_open_spans,
+)
+from stapel_video.tests.fakeprovider import FakeProvider
+
+pytestmark = pytest.mark.django_db
+
+T0 = datetime(2026, 3, 2, 10, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _quiet(settings):
+    settings.STAPEL_VIDEO = {**settings.STAPEL_VIDEO, "CALL_THREAD_MESSAGE_FUNCTION": ""}
+
+
+@pytest.fixture
+def third(django_user_model):
+    return django_user_model.objects.create_user(username="carol", password="x")
+
+
+@pytest.fixture
+def frames(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        "stapel_video.calls.services.notify_user",
+        lambda user_id, type, payload: sent.append((str(user_id), type)),
+    )
+    return sent
+
+
+def _call(caller, callee, state=CallState.ENDED, **extra):
+    now = dj_timezone.now()
+    call = Call.objects.create(**{
+        "caller": caller, "callee": callee, "state": state,
+        "room_name": f"call-{Call.objects.count()}", "thread_key": "conv-1",
+        "client_call_id": "key", "caller_session": "tab-a", "answered_session": "tab-b",
+        "answered_at": now - timedelta(seconds=90),
+        "ended_at": now if state == CallState.ENDED else None, **extra,
+    })
+    call.refresh_from_db()
+    return call
+
+
+def _kept(call):
+    call.refresh_from_db()
+    return (call.thread_key, call.room_name, call.started_at, call.answered_at,
+            call.ended_at, call.state, call.end_reason, call.media)
+
+
+# ── Erasure ────────────────────────────────────────────────────────────────
+
+
+def test_erasing_the_caller_leaves_the_callee_the_call(user, other_user):
+    call = _call(user, other_user)
+    before = _kept(call)
+    assert erase_subject("account", str(user.pk))["calls"] == 1
+    assert _kept(call) == before
+    assert (call.caller_id, call.caller_session, call.client_call_id) == (None,) * 3
+    assert (call.callee_id, call.answered_session) == (other_user.pk, "tab-b")
+
+
+def test_erasing_the_callee_leaves_the_caller_the_call(user, other_user):
+    call = _call(user, other_user)
+    before = _kept(call)
+    erase_subject("account", str(other_user.pk))
+    assert _kept(call) == before
+    assert (call.callee_id, call.answered_session) == (None, None)
+    assert (call.caller_id, call.caller_session, call.client_call_id) == (
+        user.pk, "tab-a", "key"
+    )
+
+
+def test_a_call_both_have_left_is_deleted(user, other_user, third):
+    _call(user, other_user)
+    others = _call(other_user, third, client_call_id=None)
+    erase_subject("account", user.pk)
+    assert erase_subject("account", other_user.pk)["calls"] == 2
+    assert [c.pk for c in Call.objects.all()] == [others.pk]
+
+
+def test_erasing_twice_changes_nothing_more(user, other_user):
+    call = _call(user, other_user)
+    erase_subject("account", user.pk)
+    before = _kept(call)
+    assert erase_subject("account", user.pk)["calls"] == 0
+    assert _kept(call) == before and call.callee_id == other_user.pk
+
+
+@pytest.mark.parametrize("state", [CallState.RINGING, CallState.ACCEPTED])
+def test_a_live_call_is_ended_first(
+    user, other_user, state, frames, django_capture_on_commit_callbacks
+):
+    call = _call(user, other_user, state)
+    with django_capture_on_commit_callbacks(execute=True):
+        erase_subject("account", user.pk)
+    call.refresh_from_db()
+    assert (call.state, call.caller_id) == (CallState.ENDED, None)
+    assert (str(other_user.pk), "call.ended") in frames
+    assert FakeProvider.deletions == [call.room_name]
+    assert call.media_closed_at is not None
+
+
+def test_deleting_the_account_row_forgets_the_same(user, other_user):
+    """A host that deletes the user before any erasure arrives."""
+    made, received = _call(user, other_user), _call(other_user, user)
+    user.delete()
+    made.refresh_from_db()
+    received.refresh_from_db()
+    assert (made.caller_id, made.caller_session, made.client_call_id) == (None,) * 3
+    assert made.answered_session == "tab-b"
+    assert (received.callee_id, received.answered_session) == (None, None)
+    assert (received.caller_session, received.client_call_id) == ("tab-a", "key")
+
+
+def test_the_anonymizing_path_covers_calls(user, other_user):
+    call = _call(user, other_user)
+    VideoGDPRProvider().anonymize(user.pk)
+    call.refresh_from_db()
+    assert call.caller_id is None and call.caller_session is None
+
+
+# ── What the other party still sees ────────────────────────────────────────
+
+
+def test_the_api_still_serves_the_call_to_the_other_party(api_client, user, other_user):
+    call = _call(user, other_user)
+    erase_subject("account", user.pk)
+    api_client.force_authenticate(user=other_user)
+    resp = api_client.get(reverse("video-call-detail", args=[call.pk]))
+    assert resp.status_code == 200
+    assert (resp.data["caller_id"], resp.data["callee_id"]) == ("", str(other_user.pk))
+    hangup = api_client.post(reverse("video-call-hangup", args=[call.pk]), {}, format="json")
+    assert hangup.status_code == 200
+
+
+def test_a_live_call_with_a_party_gone_can_still_end(
+    api_client, user, other_user, frames, notifications_off
+):
+    """The account row went while the call ran."""
+    call = _call(user, other_user, CallState.RINGING, answered_at=None)
+    user.delete()
+    api_client.force_authenticate(user=other_user)
+    assert api_client.get(reverse("video-call-active")).data["call"]["caller_id"] == ""
+    Call.objects.update(started_at=T0)
+    assert api_client.get(reverse("video-call-active")).data["call"] is None
+    call.refresh_from_db()
+    assert call.state == CallState.MISSED
+    assert {to for to, _type in frames} == {str(other_user.pk)}
+    assert notifications_off == [("call.missed", str(other_user.pk), "", "")]
+
+
+@pytest.fixture
+def notifications_off(monkeypatch):
+    sent = []
+
+    def _request(type, *, user_id, variables, **options):
+        sent.append((type, user_id, variables["caller_id"], variables["caller_name"]))
+        return True
+
+    monkeypatch.setattr("stapel_core.notifications.request_notification", _request)
+    return sent
+
+
+def test_nobody_rings_or_misses_a_deleted_account(user, other_user, frames, notifications_off):
+    from stapel_video.calls.services import expire_call
+
+    call = _call(user, other_user, CallState.RINGING, answered_at=None)
+    other_user.delete()
+    call.refresh_from_db()
+    assert expire_call(call)
+    assert notifications_off == []
+    assert [to for to, _type in frames] == [str(user.pk)]
+
+
+def test_a_gone_party_opens_no_door(user, other_user):
+    from stapel_video.admission import admitted_by_rows
+    from stapel_video.providers.base import MediaGrant
+
+    call = _call(user, other_user, CallState.ACCEPTED)
+    user.delete()
+    for identity, stated in (("None_x", None), ("None_x", "None"), (f"{user.pk}_x", None)):
+        assert admitted_by_rows(MediaGrant(call.room_name, identity, stated)) is False
+
+
+# ── Export ─────────────────────────────────────────────────────────────────
+
+
+def test_each_party_exports_their_own_side(user, other_user):
+    _call(user, other_user)
+    (made,) = VideoGDPRProvider().export(user.pk)["calls"]
+    (received,) = VideoGDPRProvider().export(other_user.pk)["calls"]
+    assert (made["role"], made["other_party"]) == ("caller", str(other_user.pk))
+    assert (made["client_call_id"], made["client_session_id"]) == ("key", "tab-a")
+    assert (received["role"], received["other_party"]) == ("callee", str(user.pk))
+    assert received["client_session_id"] == "tab-b"
+    assert "client_call_id" not in received
+    assert "tab-a" not in str(received) and "tab-b" not in str(made)
+    assert made["duration_seconds"] == received["duration_seconds"] == 90
+
+
+def test_an_erased_party_is_a_deleted_user_in_the_others_export(user, other_user):
+    _call(user, other_user)
+    erase_subject("account", user.pk)
+    (received,) = VideoGDPRProvider().export(other_user.pk)["calls"]
+    assert received["other_party"] == "deleted user"
+    assert str(user.pk) not in str(received)
+    assert VideoGDPRProvider().export(user.pk)["calls"] == []
+
+
+# ── The meter's connection ids ─────────────────────────────────────────────
+
+
+def _event(user, at=T0, left=None):
+    return {
+        "event_ts": left or at, "room": {"name": "room-1"},
+        "participant": {"identity": f"{user.pk}_tab", "user_id": str(user.pk),
+                        "connection_id": "tab", "joined_at": at, "scope_key": None},
+    }
+
+
+def _raw(user):
+    return ParticipantSpan.objects.filter(connection_id="tab") | (
+        ParticipantSpan.objects.filter(user_id=str(user.pk))
+    )
+
+
+def test_the_connection_id_goes_with_the_person(user, other_user):
+    handle_participant_joined(_event(user))
+    open_span(room_key="room-2", user_id=str(other_user.pk), connection_id="theirs",
+              joined_at=T0)
+    assert erase_subject("account", user.pk)["presence_spans"] == 1
+    assert not _raw(user).exists()
+    assert ParticipantSpan.objects.filter(connection_id="theirs").exists()
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_late_event_does_not_bring_the_person_back(user, closed):
+    left = T0 + timedelta(minutes=5)
+    handle_participant_joined(_event(user))
+    if closed:
+        handle_participant_left(_event(user, left=left))
+    erase_subject("account", user.pk)
+    handle_participant_joined(_event(user))
+    handle_participant_left(_event(user, left=left))
+    span = ParticipantSpan.objects.get()
+    assert span.left_at == left
+    assert not _raw(user).exists()
+
+
+def test_the_sweeper_still_recognises_an_erased_connection(user):
+    handle_participant_joined(_event(user))
+    erase_subject("account", user.pk)
+    FakeProvider.live = {"room-1": [
+        # The roster and the event may stamp the join a second apart.
+        {"identity": f"{user.pk}_tab", "joined_at": int(T0.timestamp()) + 1}
+    ]}
+    result = sweep_open_spans()
+    assert (result["confirmed"], result["closed"], result["opened"]) == (1, 0, 0)
+    assert ParticipantSpan.objects.count() == 1
+
+
+def test_a_span_erased_by_an_earlier_release_is_finished(user):
+    from stapel_video.presence import pseudonymize_user
+
+    handle_participant_joined(_event(user))
+    pseudonymize_user(user.pk)
+    ParticipantSpan.objects.update(connection_id="tab")
+    assert pseudonymize_user(user.pk) == 0
+    assert not _raw(user).exists()
+
+
+# ── Merge ──────────────────────────────────────────────────────────────────
+
+
+def _merge(guest, survivor):
+    handle_user_merged(SimpleNamespace(event_id="evt", payload={
+        "from_user_id": str(guest.pk), "into_user_id": str(survivor.pk),
+    }))
+
+
+def test_a_merged_guests_calls_follow_the_survivor(user, other_user, third):
+    made, received = _call(user, other_user), _call(other_user, user)
+    _merge(user, third)
+    _merge(user, third)
+    user.delete()
+    made.refresh_from_db()
+    received.refresh_from_db()
+    assert (made.caller_id, received.callee_id) == (third.pk, third.pk)
+    assert (made.client_call_id, made.caller_session) == ("key", "tab-a")
+
+
+@pytest.mark.parametrize("state", [CallState.ENDED, CallState.ACCEPTED])
+def test_a_call_between_the_two_accounts_goes(
+    user, third, state, django_capture_on_commit_callbacks
+):
+    room = _call(user, third, state).room_name
+    with django_capture_on_commit_callbacks(execute=True):
+        _merge(user, third)
+    assert not Call.objects.exists()
+    assert FakeProvider.deletions == ([room] if state == CallState.ACCEPTED else [])
+
+
+def test_the_survivors_live_call_stands(user, other_user, third, django_user_model, frames):
+    fourth = django_user_model.objects.create_user(username="dan", password="x")
+    guests = _call(user, other_user, CallState.ACCEPTED)
+    own = _call(third, fourth, CallState.ACCEPTED, client_call_id="own")
+    _merge(user, third)
+    guests.refresh_from_db()
+    own.refresh_from_db()
+    assert (guests.state, guests.caller_id) == (CallState.ENDED, third.pk)
+    assert own.state == CallState.ACCEPTED
+    assert (str(other_user.pk), "call.ended") in frames
+
+
+def test_a_guests_live_call_goes_on_when_the_survivor_has_none(user, other_user, third):
+    guests = _call(user, other_user, CallState.ACCEPTED)
+    _merge(user, third)
+    guests.refresh_from_db()
+    assert (guests.state, guests.caller_id) == (CallState.ACCEPTED, third.pk)
+
+
+def test_a_key_both_accounts_used_stays_with_the_survivor(user, other_user, third):
+    guests, own = _call(user, other_user), _call(third, other_user)
+    _merge(user, third)
+    guests.refresh_from_db()
+    own.refresh_from_db()
+    assert (guests.client_call_id, own.client_call_id) == (None, "key")
+    assert guests.caller_id == third.pk
+
+
+def test_calls_wait_for_the_survivor_too(user, other_user):
+    from stapel_video.actions import MergeTargetNotReady
+
+    call = _call(user, other_user, CallState.ACCEPTED)
+    absent = SimpleNamespace(pk="00000000-0000-4000-8000-000000000000")
+    with pytest.raises(MergeTargetNotReady):
+        _merge(user, absent)
+    call.refresh_from_db()
+    assert (call.state, call.caller_id) == (CallState.ACCEPTED, user.pk)
+
+
+@pytest.mark.parametrize("own", ["admitted", "left", "waiting", "denied"])
+def test_a_denial_outlives_the_merge(user, other_user, third, own):
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.DENIED)
+    RoomParticipant.objects.create(room=room, user=third, status=own)
+    _merge(user, third)
+    assert RoomParticipant.objects.get(room=room).status == ParticipantStatus.DENIED
+
+
+@pytest.mark.parametrize("host_is_guest", [True, False])
+def test_a_host_is_not_shut_out_of_their_own_room(user, third, host_is_guest):
+    """One of the two accounts opened the room, the other was refused in it."""
+    host, refused = (user, third) if host_is_guest else (third, user)
+    room = Room.objects.create(created_by=host, join_code="abc-defg-hij")
+    RoomParticipant.objects.create(
+        room=room, user=host, status=ParticipantStatus.ADMITTED, role="host"
+    )
+    RoomParticipant.objects.create(
+        room=room, user=refused, status=ParticipantStatus.DENIED
+    )
+    _merge(user, third)
+    row = RoomParticipant.objects.get(room=room)
+    assert (row.user_id, row.status, row.role) == (third.pk, "admitted", "host")

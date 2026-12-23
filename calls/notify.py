@@ -93,8 +93,9 @@ def _push_wanted(call) -> bool:
 
 
 def notify_missed(call) -> bool:
-    """Push "you missed a call from X" to the callee's devices."""
-    return _request(TYPE_MISSED, call)
+    """Push "you missed a call from X" to the callee's devices, if there is
+    still a callee."""
+    return call.callee_id is not None and _request(TYPE_MISSED, call)
 
 
 def _callee_is_live(call) -> bool:
@@ -165,7 +166,7 @@ def _variables(notification_type: str, call) -> dict:
 
     variables = {
         "call_id": str(call.id),
-        "caller_id": str(call.caller_id),
+        "caller_id": str(call.caller_id or ""),
         "caller_name": _caller_name(call),
         "thread_key": call.thread_key,
         "media": call.media,
@@ -218,6 +219,8 @@ def _caller_name(call) -> str:
     """
     from ..services import _display_name
 
+    if call.caller_id is None:
+        return ""
     try:
         return _display_name(call.caller)
     except Exception:  # pragma: no cover - a name is never worth a failed push

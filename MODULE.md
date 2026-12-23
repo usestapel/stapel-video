@@ -95,7 +95,7 @@
   `video.presence.usage_rollup` and `video.presence.usage_rollup_by_month`;
   consumes
   `user.deleted` (GDPR), `user.merged` (a guest account absorbed into an
-  existing one — rooms, admissions and the meter follow the survivor) and
+  existing one — rooms, admissions, calls and the meter follow the survivor) and
   `profile.changed` (pushes a renamed person's new
   name onto the connections they already hold — the name is a claim frozen
   inside the join token, so a rename otherwise reaches a live call only on
@@ -284,9 +284,11 @@ frame and no push. A repeat rings only while the call still rings and its
 deadline has not passed.
 
 The push is deduplicated by the consumer of `notification.requested` on the bus,
-which must be stapel-notifications 0.29.0 or later. That is not a dependency of
-this package; `stapel_video.W010` warns where an older one is installed
-alongside. One case is left: for a callee whose push was
+which must be stapel-notifications 0.29.0 or later; 0.36.1 is recommended, as the
+version that also keeps two notification types of one event apart. That is not a
+dependency of this package; `stapel_video.W010` warns where one older than 0.29.0 is
+installed alongside, unless no call can be placed because the default
+`CALL_AUTHORIZER` has nobody to ask. One case is left: for a callee whose push was
 suppressed the frame is the whole ring, and a frame is best effort. If the channel
 layer loses it, or a host with `ATOMIC_REQUESTS` dies between its commit and the
 send, no repeat rings again and `GET /calls/active` is what shows the call.
@@ -377,6 +379,36 @@ refusing it: a timeout, the caller hanging up, the room closing. Variables:
 `call_id`, `caller_id`, `caller_name`, `thread_key`, `media`, `expires_at` (the
 ring's deadline); `call.incoming` adds `push_url` and `url` when the host set
 `CALL_INCOMING_URL`; `call.missed` adds `state` and `end_reason`.
+
+**The host declares both types, with their channels.** stapel-notifications sends an
+undeclared type nowhere, and one without `channels` nowhere either; there is no
+error on this side, so a missed call simply is not notified. Ready to paste:
+
+```python
+STAPEL_NOTIFICATIONS = {
+    "CATEGORIES": {
+        "calls": {
+            "title_key": "notifications.category.calls",
+            "default_channels": ["push"],
+        },
+    },
+    "TYPES": {
+        "call.incoming": {
+            "channels": ["push"], "group": "system", "category": "calls",
+            "inbox": False,
+        },
+        "call.missed": {
+            "channels": ["push"], "group": "system", "category": "calls",
+        },
+    },
+}
+```
+
+The category gives calls a switch of their own; `group` is a closed list
+(`stapel_notifications.E001`) without one for calls. Categories need
+stapel-notifications 0.32.0; with an older one leave out `CATEGORIES`, `category` and
+`inbox`. Merge the entries into the dicts the host already has. The variables above
+are what the copy of the two pushes can use.
 
 **Known gap:** a push already delivered cannot be withdrawn, because
 stapel-notifications has no cancel, and its push channel forwards a fixed set
@@ -518,9 +550,76 @@ stops them:
 
 Any other value is `stapel_video.E012`.
 
-**`proxy` protects only if the media server's signalling port cannot be reached
-from outside except through the proxy.** Otherwise a token holder dials the port
-directly and the check never runs. Nothing in this package can see that.
+#### Setting up `proxy`
+
+**The media server's signalling port must not be reachable from outside.** This
+comes first: a client that reaches the port directly is never checked, and nothing
+in this package can see that. Bind it to loopback or a private network, and check
+from a machine outside, with the server's public address and every signalling port
+it listens on (7880 is LiveKit's default):
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' --max-time 5 http://media.example.com:7880/
+```
+
+It has to fail to connect and print `000`. Any HTTP status means the port is open.
+
+**The proxy** asks before every request to the media server's signalling paths. For
+nginx, with `http_auth_request_module`:
+
+```nginx
+location /rtc {
+    auth_request /_media_admission;
+    proxy_pass http://127.0.0.1:7880;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 3600s;
+    access_log off;                       # the query holds the token
+}
+
+location = /_media_admission {
+    internal;
+    proxy_pass http://backend/video/api/v1/media/admission;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_set_header Host $host;                    # ALLOWED_HOSTS
+    proxy_set_header X-Forwarded-Proto $scheme;     # or a redirect to https answers
+    proxy_set_header X-Original-URI $request_uri;
+    proxy_set_header X-Original-Authorization $http_authorization;
+    proxy_set_header Authorization "";
+}
+```
+
+- `auth_request` passes a 403 on. It turns every other refusal, a 503 included,
+  into a 500, and so it does when the backend is down: nobody new gets in, and
+  running calls go on.
+- The whole join URL travels in one header, and it is long: the token alone is
+  several hundred bytes and a client adds its own parameters. The limits to look at
+  are nginx `large_client_header_buffers` (8k a line), gunicorn
+  `--limit-request-field_size` (8190) and uWSGI `buffer-size` (4096 for all headers,
+  usually too small). A header over the limit is refused by the server in front of
+  Django, so the client sees a 500 and this package logs nothing.
+
+**Prove that it is asked.** Through the public address, with a token that is none:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' 'https://example.com/rtc?access_token=x'
+```
+
+403 is this check's answer. 401 is the media server's own: the request went past the
+check. 500 means that the check gave no verdict or was not reached. A join that
+succeeds afterwards shows that valid tokens still pass.
+
+**Prove that webhooks arrive**, for `webhook` and `proxy` alike (both remove a
+refused join on the webhook):
+
+```bash
+python manage.py video_webhook_status --wait 60   # join any room meanwhile
+```
+
+`A webhook was accepted.` and exit code 0 is the proof. It fails when none arrived,
+and says so when one arrived and its signature was refused.
 
 **The endpoint.** `GET /video/api/v1/media/admission` is always mounted. The
 proxy sends `X-Original-URI` (the raw request target, with its query) and
@@ -544,19 +643,23 @@ An error tracker that attaches request headers has to mask `X-Original-URI` and
 `X-Original-Authorization`. It answers under `ATOMIC_REQUESTS` with the database
 down too.
 
-The token is the only
-credential: its signature, issuer and validity period are checked before any
-query. A request that carries two tokens, or spells `access_token` another way,
-is refused, because the media server might read the other one. The endpoint is
-not throttled here, since all its requests come from the proxy's address.
+The token is the only credential: its signature, issuer and validity period are
+checked before any query. A request that carries two tokens, or spells
+`access_token` another way, is refused, because the media server might read the
+other one. The endpoint is not throttled here, since all its requests come from the
+proxy's address.
+
+#### Who may connect
 
 **The default rule** (`stapel_video.admission.admitted_by_rows`): in a live call,
 the caller, and the callee once they accepted; in a room, a participant who is
 `admitted` or `left`. `waiting` and `denied` are refused, and so is, by the proxy
-check, a room name this module does not know. `left` is let in because the row is one per person
-while tabs are many, and a token exists only for somebody who was admitted.
+check, a room name this module does not know. `left` is let in because the row is
+one per person while tabs are many, and a token exists only for somebody who was
+admitted.
 
-**A host with its own rooms sets the resolver before it turns either value on.**
+**A host with its own rooms must set `MEDIA_ADMISSION_RESOLVER` before it turns
+`proxy` or `webhook` on.**
 With the default one, `proxy` refuses everybody in those rooms. The webhook line
 leaves them alone and logs a warning, so they are not protected; that includes a
 room of this module whose row was deleted. `stapel_video.W012` says so at boot when
@@ -720,7 +823,8 @@ GDPR: `ParticipantSpan.user_id` is a `CharField`, not a FK, so erasure is a
 decision rather than a cascade. `VideoGDPRProvider.delete` **pseudonymizes**
 it (a keyed digest) instead of deleting the rows: the person goes, the
 counters, distinct counts and pair overlaps do not move, and closed reporting
-periods are not silently restated.
+periods are not silently restated. `connection_id`, which names one of the person's
+devices, is rewritten the same way; a webhook that arrives later still finds the row.
 
 ### 7. The scope dimension + the per-tenant usage read — `USAGE_MANDATE` / `USAGE_AUTHORIZER`
 
@@ -848,7 +952,7 @@ owns only what is its own — the rows, idempotently, counted.
 computes, not workspace or meeting ids a scoped erasure could match on —
 claiming those types would mint a receipt for work nobody could have done.
 
-**Counts** `{rooms, participations, presence_spans}`.
+**Counts** `{rooms, participations, presence_spans, calls}`.
 
 - `rooms` — rooms the subject hosted, hard-deleted (cascading to their
   participant rows).
@@ -861,8 +965,23 @@ claiming those types would mint a receipt for work nobody could have done.
   the same seconds, one subject stays one subject (distinct counts and pair
   overlaps do not move), and nothing reversible is left. Deleting the rows
   would silently restate invoices. This is why `ParticipantSpan.user_id` is a
-  `CharField` and not an FK — see §6. **The count is rows touched**, and the
+  `CharField` and not an FK — see §6. `connection_id` gets a digest too. **The count is rows touched**, and the
   receipt means "made unattributable", not "deleted".
+- `calls` — 1:1 calls the subject was in. A call is two people's record, so only
+  the subject's side goes (`calls/parties.py`): their user reference and, for the
+  caller, `caller_session` and `client_call_id`, for the callee `answered_session`.
+  A live call is ended first. A call with neither side left is deleted.
+
+**What the other party keeps** is the call's id, room name, conversation
+(`thread_key`), scope, media, state, end reason, the three timestamps and their own
+session id. The API answers `""` for the erased party's id, and the other party's
+export says `deleted user`. Deleting the user row without an erasure does the same
+through the foreign keys. What other services hold is theirs to erase: the thread
+line in the conversation and a `call.missed` already delivered with a name in it.
+
+**The export** (`VideoGDPRProvider.export`) lists `calls` from the subject's side:
+the other party's device session is left out, and so is the caller's
+`client_call_id` for the callee.
 
 **Why the probe matters.** Before 0.8.0 this module registered a
 `GDPRProvider` and shipped no probe subscriber, so an owners-health board
@@ -885,12 +1004,13 @@ visitor opened before signing in goes with them and no erasure is ever
 requested for it. `ParticipantSpan` has no FK and survives — and keeps
 metering one human as two billable people, which is the same defect wearing
 a different face. `stapel_video.actions.handle_user_merged` re-points all
-three onto the survivor in one transaction:
+of them onto the survivor in one transaction:
 
 | Model | Column | Rule |
 |---|---|---|
 | `Room` | `created_by` | plain rewrite; no constraint is scoped to the creator |
-| `RoomParticipant` | `user` | deduplicated against `video_participant_uniq` — where both accounts hold a row in one room the survivor's own admission stays and the guest's is dropped |
+| `RoomParticipant` | `user` | deduplicated against `video_participant_uniq` — where both accounts hold a row in one room the survivor's own admission stays and the guest's is dropped, except that a guest's `denied` makes the survivor's `denied`: signing in does not undo a removal. It does not disconnect them. The host of the room is never denied in it this way |
+| `Call` | `caller`, `callee` | re-pointed. A call between the two accounts is deleted. If the survivor is in a live call, the guest's live call ends. A `client_call_id` both used stays with the survivor's call |
 | `ParticipantSpan` | `user_id` | re-keyed, see below |
 
 **Why the meter is re-keyed here, when erasure refuses to touch it.** The
@@ -906,7 +1026,7 @@ signed in during. A span already pseudonymized by an erasure carries no
 original id, so the exact-id filter never matches it and it stays erased.
 
 A guest who owns nothing here is a quiet no-op (also the at-least-once
-idempotency path). A guest who owns rooms or admissions while the survivor
+idempotency path). A guest who owns rooms, admissions or calls while the survivor
 has no user row here yet raises `MergeTargetNotReady` so the outbox
 redelivers. A guest whose only trace is metered time needs no survivor row
 at all — the meter is a `CharField` with nothing to point at — and is merged

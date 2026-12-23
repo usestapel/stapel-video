@@ -804,16 +804,6 @@ def test_several_locks_are_taken_in_primary_key_order(user, other_user):
 # ── Under real concurrency ─────────────────────────────────────────────────
 
 
-@pytest.fixture
-def row_locks(transactional_db):
-    """The test needs row locks and concurrent writers.
-
-    With STAPEL_TEST_DATABASE_URL set a skip here is a failure (conftest.py).
-    """
-    if connection.vendor != "postgresql":
-        pytest.skip("needs a real Postgres (STAPEL_TEST_DATABASE_URL)")
-
-
 def _at_once(*targets):
     """Run the targets in parallel threads; a refusal is an outcome, not an error."""
     barrier, errors = threading.Barrier(len(targets)), []
@@ -843,7 +833,9 @@ def _the_call_left():
     return Call.objects.get(state__in=("ringing", "accepted"))
 
 
-def test_crossed_creates_under_real_concurrency(row_locks, user, other_user):
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
+def test_crossed_creates_under_real_concurrency(user, other_user):
     """Both parties place at once, both past the busy gate, many times over."""
     from django.test import RequestFactory
 
@@ -872,7 +864,9 @@ def test_crossed_creates_under_real_concurrency(row_locks, user, other_user):
         services.accept_call(live, live.callee)  # and it can be answered
 
 
-def test_crossed_accepts_under_real_concurrency(row_locks, user, other_user):
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
+def test_crossed_accepts_under_real_concurrency(user, other_user):
     """Both parties answer the other's ring at once, many times over."""
     for _ in range(25):
         Call.objects.all().delete()
@@ -884,8 +878,10 @@ def test_crossed_accepts_under_real_concurrency(row_locks, user, other_user):
         assert _the_call_left().state == CallState.ACCEPTED
 
 
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
 def test_a_cancel_racing_the_ring_timeout_under_real_concurrency(
-    row_locks, user, other_user, notifications
+    user, other_user, notifications
 ):
     """Both endings run at once; the callee is notified of one missed call."""
     for _ in range(25):
@@ -900,8 +896,10 @@ def test_a_cancel_racing_the_ring_timeout_under_real_concurrency(
         assert [t for t, _u, _v in notifications] == ["call.missed"]
 
 
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
 def test_a_repeat_racing_its_first_attempt_rings_once_under_real_concurrency(
-    row_locks, user, other_user, frames, notifications
+    user, other_user, frames, notifications
 ):
     """The first is past its insert, the repeat finds the row, both reach the ring."""
     from django.test import RequestFactory
@@ -928,8 +926,10 @@ def test_a_repeat_racing_its_first_attempt_rings_once_under_real_concurrency(
         }
 
 
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
 def test_accept_does_not_wait_for_presence_under_real_concurrency(
-    row_locks, api_client, user, other_user, ring_steps
+    api_client, user, other_user, ring_steps
 ):
     """Presence hangs until the call has been answered: the frame is out."""
     asked, answered = threading.Event(), threading.Event()
@@ -1556,3 +1556,29 @@ def test_the_link_is_the_hosts_to_shape(user, other_user, settings, target, expe
 
     settings.STAPEL_VIDEO = {**settings.STAPEL_VIDEO, "CALL_INCOMING_URL": target}
     assert incoming_url(Call(caller=user, callee=other_user, thread_key="a/b")) == expected
+
+
+@pytest.mark.parametrize("extra, warns", [
+    ({}, False),
+    ({"CALL_PARTICIPANTS_FUNCTION": "video_test.w010_members"}, True),
+    ({"CALL_PARTICIPANTS_FUNCTION": ""}, False),
+    ({"CALL_AUTHORIZER": "stapel_video.calls.authorize.allow_any"}, True),
+], ids=["unrouted", "routed", "no function", "own authorizer"])
+def test_w010_is_silent_where_no_call_can_be_placed(settings, monkeypatch, extra, warns):
+    """A host that uses only rooms never gave the default authorizer its answer."""
+    from importlib import metadata
+
+    from stapel_core.comm import function_registry
+
+    from stapel_video.checks import check_notifications_deduplicates_the_ring
+
+    name = "video_test.w010_members"
+    function_registry.register(name, lambda payload: {})
+    monkeypatch.setattr(metadata, "version", lambda _name: "0.28.4")
+    settings.STAPEL_VIDEO = {"VIDEO_PROVIDER": "stapel_video.tests.fakeprovider.FakeProvider", **extra}
+    try:
+        found = check_notifications_deduplicates_the_ring(None)
+    finally:
+        function_registry._providers.pop(name, None)
+    assert [m.id for m in found] == (["stapel_video.W010"] if warns else [])
+    assert all("0.36.1" in m.hint for m in found)

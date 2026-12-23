@@ -1326,11 +1326,11 @@
           },
           "caller_id": {
             "type": "string",
-            "description": "Who rang"
+            "description": "Who rang. \"\" once that account was erased"
           },
           "callee_id": {
             "type": "string",
-            "description": "Who was rung"
+            "description": "Who was rung. \"\" once that account was erased"
           },
           "room_name": {
             "type": "string",

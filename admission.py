@@ -99,7 +99,9 @@ def _call_entitled(room_name: str) -> dict | None:
     live = call.state in LIVE_STATES and not (
         ringing and timezone.now() >= ring_deadline(call)
     )
-    return {call.caller_id: live, call.callee_id: live and not ringing}
+    entitled = {call.caller_id: live, call.callee_id: live and not ringing}
+    entitled.pop(None, None)  # a party whose account is gone
+    return entitled
 
 
 def _room_entitled(room_name: str) -> dict | None:

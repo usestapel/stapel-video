@@ -677,14 +677,16 @@ def check_notifications_deduplicates_the_ring(app_configs, **kwargs):
 
     The request crosses the bus, so this package neither imports nor requires
     the consumer. Its version is visible only where both are installed in one
-    environment; a consumer that runs elsewhere is not checked.
+    environment; a consumer that runs elsewhere is not checked. Silent where no
+    call can be placed: a host that uses only rooms never routed the Function the
+    default ``CALL_AUTHORIZER`` asks.
     """
     import re
     from importlib import metadata
 
     from .conf import video_settings
 
-    if not video_settings.CALL_NOTIFY_ON_RING:
+    if not video_settings.CALL_NOTIFY_ON_RING or _no_call_can_be_placed():
         return []
     try:
         installed = metadata.version("stapel-notifications")
@@ -697,10 +699,30 @@ def check_notifications_deduplicates_the_ring(app_configs, **kwargs):
         checks.Warning(
             f"stapel-notifications {installed} ignores dedup_key, so a retried "
             "POST /calls can push the same incoming call to a phone twice.",
-            hint="Upgrade stapel-notifications to 0.29.0 or later.",
+            hint=(
+                "Upgrade stapel-notifications: 0.29.0 honours dedup_key, and "
+                "0.36.1, the recommended one, also keeps two notification types "
+                "of one event apart."
+            ),
             id="stapel_video.W010",
         )
     ]
+
+
+def _no_call_can_be_placed() -> bool:
+    """The default authorizer refuses every call it cannot ask about."""
+    from stapel_core.comm import function_unreachable_reason
+
+    from .calls.authorize import thread_participants
+    from .conf import video_settings
+
+    try:
+        if video_settings.CALL_AUTHORIZER is not thread_participants:
+            return False
+        name = (video_settings.CALL_PARTICIPANTS_FUNCTION or "").strip()
+        return not name or bool(function_unreachable_reason(name))
+    except Exception:
+        return False  # E013 reports an authorizer that cannot be imported
 
 
 @checks.register(checks.Tags.compatibility)

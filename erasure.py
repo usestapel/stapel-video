@@ -36,6 +36,10 @@ Rooms and admissions are the person's own trail and go: a room the subject
 hosted is hard-deleted (cascading to its participant rows), and their
 admission to somebody else's room is removed while that room survives for
 its host.
+
+A call is the trail of two people, so it is anonymized on the side of the
+subject (:func:`stapel_video.calls.parties.forget_party`) and deleted once both
+sides are gone.
 """
 from __future__ import annotations
 
@@ -88,9 +92,12 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     if key is None or key == "":
         return None
 
+    from .calls.parties import forget_party
     from .models import Room, RoomParticipant
     from .presence import pseudonymize_user
 
+    # A call belongs to two people: this one goes, the other keeps the call.
+    calls = forget_party(key)
     # Rooms the subject hosted, cascading to every admission row on them —
     # attendance at a call that no longer exists.
     rooms = _deleted(Room, created_by_id=key)
@@ -105,6 +112,7 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
         "rooms": rooms,
         "participations": participations,
         "presence_spans": spans,
+        "calls": calls,
     }
 
 

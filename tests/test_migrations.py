@@ -74,10 +74,8 @@ def _valid(name):
 
 
 @pytest.fixture
-def migrated_back(request):
+def migrated_back():
     """Whatever a test does to the schema, the next one finds it complete."""
-    if connection.vendor != "postgresql":
-        pytest.skip("needs a real Postgres (STAPEL_TEST_DATABASE_URL)")
     yield
     from stapel_video.models import Call
 
@@ -85,6 +83,7 @@ def migrated_back(request):
     _migrate(None)
 
 
+@pytest.mark.postgres
 @pytest.mark.django_db(transaction=True)
 def test_an_interrupted_unique_build_is_replaced(migrated_back, user, other_user):
     """The way it really breaks: duplicates make the build fail halfway."""
@@ -105,6 +104,7 @@ def test_an_interrupted_unique_build_is_replaced(migrated_back, user, other_user
     assert _valid(CLIENT_ID) is None
 
 
+@pytest.mark.postgres
 @pytest.mark.django_db(transaction=True)
 def test_an_interrupted_room_index_is_replaced(migrated_back):
     _migrate("0008_webhook_health")

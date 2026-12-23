@@ -116,7 +116,7 @@ def handle_participant_left(parsed: dict) -> None:
     span = (
         ParticipantSpan.objects.filter(
             room_key=room_key,
-            connection_id=participant["connection_id"],
+            connection_id__in=_spellings(participant["connection_id"]),
             left_at__isnull=True,
         )
         .order_by("-joined_at")
@@ -216,6 +216,12 @@ def open_span(
     joined_at = _aware(joined_at)
     if closed_at is not None:
         closed_at = max(_aware(closed_at), joined_at)
+    # An event that arrives after its person was erased finds the erased row.
+    erased = ParticipantSpan.objects.filter(
+        connection_id=_pseudonym(connection_id), joined_at=joined_at
+    ).first()
+    if erased is not None:
+        return erased, False
     with transaction.atomic():
         span, created = ParticipantSpan.objects.get_or_create(
             connection_id=str(connection_id),
@@ -469,11 +475,12 @@ def sweep_open_spans(*, now: datetime | None = None) -> dict:
             for p in (live or [])
             if p.get("connection_id")
         }
+        present = {name for each in alive for name in _spellings(each)}
         open_spans = list(
             ParticipantSpan.objects.filter(room_key=room_key, left_at__isnull=True)
         )
         for span in open_spans:
-            if span.connection_id in alive:
+            if span.connection_id in present:
                 ParticipantSpan.objects.filter(
                     pk=span.pk, left_at__isnull=True
                 ).update(last_seen_at=now)
@@ -483,7 +490,7 @@ def sweep_open_spans(*, now: datetime | None = None) -> dict:
 
         known = {span.connection_id for span in open_spans}
         for connection_id, participant in alive.items():
-            if connection_id in known or not participant.get("joined_at"):
+            if known.intersection(_spellings(connection_id)) or not participant.get("joined_at"):
                 continue
             _, created = open_span(
                 room_key=room_key,
@@ -524,20 +531,42 @@ def pseudonymize_user(user_id) -> int:
     stay one person, distinct counts and pair overlaps survive untouched) and
     not reversible without the deployment's SECRET_KEY.
 
+    The connection id names one of the person's devices and gets a pseudonym of
+    its own. Webhooks and the sweeper find a row under either spelling, so a late
+    event neither brings the person back nor loses the departure.
+
     Returns the number of rows rewritten.
     """
+    user_id, erased = str(user_id), _pseudonym(user_id)
+    count = ParticipantSpan.objects.filter(user_id=user_id).update(user_id=erased)
+    named = ParticipantSpan.objects.filter(user_id=erased).exclude(
+        connection_id__startswith=_ERASED
+    )
+    for connection_id in set(named.values_list("connection_id", flat=True)):
+        named.filter(connection_id=connection_id).update(
+            connection_id=_pseudonym(connection_id)
+        )
+    return count
+
+
+_ERASED = "erased:"
+
+
+def _pseudonym(value) -> str:
+    """A stable keyed digest standing in for an identifier."""
     from django.conf import settings
 
     import hashlib
     import hmac
 
-    user_id = str(user_id)
-    digest = hmac.new(
-        str(settings.SECRET_KEY).encode(), user_id.encode(), hashlib.sha256
+    return _ERASED + hmac.new(
+        str(settings.SECRET_KEY).encode(), str(value).encode(), hashlib.sha256
     ).hexdigest()[:32]
-    return ParticipantSpan.objects.filter(user_id=user_id).update(
-        user_id=f"erased:{digest}"
-    )
+
+
+def _spellings(connection_id) -> tuple:
+    """The two values a connection may have in the table: its own and erased."""
+    return str(connection_id), _pseudonym(connection_id)
 
 
 # ── Reading: periods, union, aggregates ────────────────────────────────────

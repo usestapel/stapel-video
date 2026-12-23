@@ -11,6 +11,22 @@
 - **Declare `MEDIA_BOUNDARY`**, or `stapel_video.W011` warns at boot. MODULE.md
   § 4h says what each value needs. Tokens minted by 0.15.0 are accepted by the
   new check, so it can be switched on while they are in use.
+- **Before `MEDIA_BOUNDARY=proxy`:** close the media server's signalling port to the
+  outside, and forward both headers. MODULE.md § 4h has the nginx fragment and the
+  commands that prove each step. **A host with its own rooms** sets
+  `MEDIA_ADMISSION_RESOLVER` before `proxy` or `webhook`.
+- **Web clients** see `ROOM_DELETED` when a call ends, after `call.ended`. A client
+  that treats every disconnect as a failure to reconnect from has to treat this one
+  as the end. A client keeps its `client_session_id` across restarts.
+- **Declare `call.incoming` and `call.missed` with channels** in
+  `STAPEL_NOTIFICATIONS`; without them nobody is notified and nothing says so.
+  MODULE.md has the block. stapel-notifications 0.36.1 or later is recommended
+  wherever it runs: it keeps two notification types of one event apart. 0.29.0
+  remains the version below which `stapel_video.W010` warns. No dependency changed.
+- **Run the migrations** before the new code serves requests. `0009` is not atomic,
+  like `0006`.
+- **A client or a report that reads calls** has to accept `""` for `caller_id` or
+  `callee_id`, and Python code `None`.
 - **An out-of-tree `VideoProvider`** keeps working. Without `read_token` the
   admission endpoint answers 503, and without `kind` on webhook participants the
   `webhook` boundary removes nobody.
@@ -55,15 +71,38 @@ All of these apply at default settings.
   `left` itself, so only a host that does is affected.
 - **A lobby decision or a join no longer overwrites a denial** that was stored a
   moment earlier.
+- **Erasing an account anonymizes its 1:1 calls.** Before: deleting the user deleted
+  the calls, for the other party as well; now: the erased side is emptied and the
+  other party keeps the call, with `""` for the erased party's id. A live call ends
+  first, and a call with neither side left is deleted. Presence spans lose
+  the connection id as well as the user id.
+- **`user.merged` moves the guest's calls** to the surviving account; they were
+  deleted with the guest. A guest who was refused in a room leaves the survivor
+  refused there; before, the survivor's own row stood.
 - **Media tokens state their user** in the metadata, as `stapel_user_id`. The
   connection identity is unchanged.
 
 ### Known limits
 
-- After `user.merged`, a media token minted for the absorbed account is refused on a
-  reconnect. The client asks for a new one.
-- Where user ids are free text containing `_`, a token minted by 0.15.0 whose
+- **Without a boundary an issued token keeps working.** With `MEDIA_BOUNDARY` empty
+  or `accepted_none` the media server accepts it again after a removal or the end of
+  a call, until it expires. Measured on LiveKit 1.10.0 and 1.13.6. With `webhook`
+  such a person is connected for a moment before they are removed.
+- **Only `services.remove_participant` makes a removal stick.** The provider's
+  `remove_participant` disconnects and stores nothing, so the check lets the person
+  in again. A removal is per person, not per device.
+- A connection whose token does not state its user (minted by 0.15.0 or by the host
+  itself) and whose session id contains `_` is not disconnected by a removal, only
+  logged. The boundary refuses it when it reconnects.
+- Where user ids are free text containing `_`, a valid token minted by 0.15.0 whose
   session id contains `_` too may get no verdict (503) until it expires.
+- After `user.merged`, a media token minted for the absorbed account is refused on a
+  reconnect (403). The client asks for a new one: `/join`, or `/calls/{id}/token`.
+- A caller that sent no `client_session_id` is not held to one device.
+- A proxy that forwards neither `Authorization` nor `X-Original-Authorization`
+  cannot be told from a client that sent none.
+- The webhook line leaves a room without a row alone, also one whose row was deleted.
+- Whether the signalling port is closed cannot be seen from here.
 
 ### Added
 
@@ -83,10 +122,15 @@ All of these apply at default settings.
   `manage.py video_webhook_status [--wait SECONDS]`: whether the media server's
   webhooks arrive and are accepted. Rejected ones are counted.
 - `VideoProvider.delete_room`. Without it media rooms are not deleted.
-- Migrations, all reversible and safe while 0.15.0 is still running:
+- `calls` in the personal data export and in the erasure receipt's counts.
+- `stapel_video.W010` is silent on a host where no call can be placed because the
+  default `CALL_AUTHORIZER` has no Function to ask.
+- Migrations, all safe while 0.15.0 is still running:
   `0007` adds two nullable columns to `video_call`, `0008` creates the one-row
   table `video_webhookhealth`, `0009` indexes `video_room.provider_room_ref`
-  (`CONCURRENTLY` on PostgreSQL, not atomic; see 0006 below).
+  (`CONCURRENTLY` on PostgreSQL, not atomic; see 0006 below), `0010` lets the two
+  parties of a call be NULL. All are reversible, `0010` only while no call has lost a
+  party.
 - `VideoProvider.read_token`, and `kind` and `stated_user_id` on the participants
   of `parse_webhook` and `list_participants`.
 - `stapel_video.E013`: an authorisation callable is an async function, a class, a

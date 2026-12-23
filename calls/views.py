@@ -55,8 +55,8 @@ def call_to_dto(call) -> CallResponse:
     return CallResponse(
         id=str(call.id),
         thread_key=call.thread_key,
-        caller_id=str(call.caller_id),
-        callee_id=str(call.callee_id),
+        caller_id=str(call.caller_id or ""),
+        callee_id=str(call.callee_id or ""),
         room_name=call.room_name,
         media=call.media,
         state=call.state,

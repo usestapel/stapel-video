@@ -119,7 +119,7 @@ def handle_user_merged(event):
     guest as a SECOND billable person, which is the same defect wearing a
     different face.
 
-    Three models are re-pointed here, in one transaction:
+    Four models are re-pointed here, in one transaction:
 
     * :class:`~stapel_video.models.Room` — ``created_by``. Plain rewrite; no
       constraint is scoped to the creator.
@@ -129,7 +129,12 @@ def handle_user_merged(event):
       dropped. An admission is state, and re-derivable — the person knocks
       again and the lobby answers. Nobody is ejected by the drop: a live
       connection lives on the provider and in the meter, and the meter moves.
+      One thing the guest's row does pass on: a refusal. ``DENIED`` on either
+      side is ``DENIED`` afterwards, or signing in would undo a removal; except
+      in a room either account opened, which its host cannot be shut out of.
     * :class:`~stapel_video.models.ParticipantSpan` — ``user_id``. See below.
+    * :class:`~stapel_video.calls.models.Call` — both parties. See
+      :func:`stapel_video.calls.parties.carry_over`.
 
     **Why the meter is re-keyed, when erasure refuses to touch it.** The
     ledger rule for this table is *scrub the person, keep the counters*, and
@@ -152,7 +157,7 @@ def handle_user_merged(event):
     * the guest owns nothing here (never opened a call, or a previous
       delivery already moved it all) — a genuine no-op, returned quietly;
       this is also the at-least-once idempotency path;
-    * the guest owns rooms or admissions but the survivor has no user row
+    * the guest owns rooms, admissions or calls but the survivor has no user row
       here yet — NOT a no-op. :class:`MergeTargetNotReady` is raised so the
       event is redelivered, because returning success would let the outbox
       mark it delivered and lose the rooms for good.
@@ -164,8 +169,17 @@ def handle_user_merged(event):
     """
     from django.contrib.auth import get_user_model
     from django.db import transaction
+    from django.db.models import Q
 
-    from .models import ParticipantSpan, Room, RoomParticipant
+    from .calls.models import Call
+    from .calls.parties import carry_over
+    from .models import (
+        ParticipantRole,
+        ParticipantSpan,
+        ParticipantStatus,
+        Room,
+        RoomParticipant,
+    )
 
     payload = event.payload or {}
     from_user_id = payload.get("from_user_id")
@@ -183,7 +197,10 @@ def handle_user_merged(event):
         try:
             guest_admissions = list(RoomParticipant.objects.filter(
                 user_id=from_user_id
-            ))
+            ).select_related("room"))
+            has_calls = Call.objects.filter(
+                Q(caller_id=from_user_id) | Q(callee_id=from_user_id)
+            ).exists()
             owns_rooms = Room.objects.filter(created_by_id=from_user_id).exists()
             # The survivor probe is read under the same guard, because a
             # malformed *into* id must not escape as a poison pill either.
@@ -206,7 +223,7 @@ def handle_user_merged(event):
             user_id=str(from_user_id)
         ).update(user_id=str(into_user_id))
 
-        if not (guest_admissions or owns_rooms):
+        if not (guest_admissions or owns_rooms or has_calls):
             if moved_spans:
                 logger.info(
                     "user.merged %s -> %s: %s presence spans re-keyed",
@@ -226,7 +243,20 @@ def handle_user_merged(event):
             if admission.room_id in survivor_room_ids:
                 # The survivor already has a row in this room: theirs stays,
                 # with its status, role and joined_at. Reassigning would
-                # violate video_participant_uniq.
+                # violate video_participant_uniq. A refusal is kept from either.
+                kept = RoomParticipant.objects.filter(
+                    room_id=admission.room_id, user_id=into_user_id
+                )
+                host = str(admission.room.created_by_id)
+                if host == str(from_user_id):
+                    kept.update(
+                        status=ParticipantStatus.ADMITTED, role=ParticipantRole.HOST
+                    )
+                elif (
+                    admission.status == ParticipantStatus.DENIED
+                    and host != str(into_user_id)
+                ):
+                    kept.update(status=ParticipantStatus.DENIED)
                 admission.delete()
                 dropped_admissions += 1
                 continue
@@ -238,14 +268,16 @@ def handle_user_merged(event):
         moved_rooms = Room.objects.filter(created_by_id=from_user_id).update(
             created_by_id=into_user_id
         )
+        moved_calls = carry_over(from_user_id, into_user_id)
 
     logger.info(
         "user.merged %s -> %s: %s rooms re-hosted, %s admissions moved, %s "
-        "dropped as duplicates, %s presence spans re-keyed",
+        "dropped as duplicates, %s presence spans re-keyed, %s call sides moved",
         from_user_id,
         into_user_id,
         moved_rooms,
         moved_admissions,
         dropped_admissions,
         moved_spans,
+        moved_calls,
     )

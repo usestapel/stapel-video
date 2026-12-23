@@ -350,7 +350,7 @@ def _settle_live_calls(*user_ids, exclude=None) -> list:
     Reads a roster from the provider where a reconnect window has run out, so
     call it outside a transaction.
     """
-    pairs = [str(uid) for uid in user_ids]
+    pairs = [str(uid) for uid in user_ids if uid is not None]
     live = Call.objects.filter(
         Q(caller_id__in=pairs) | Q(callee_id__in=pairs), state__in=LIVE_STATES
     ).exclude(pk=exclude)
@@ -418,7 +418,7 @@ def _lock_live_calls(call: Call):
     Locks are taken in primary-key order by everybody who takes more than one,
     so two requests resolving the same set queue up instead of deadlocking.
     """
-    pair = [str(call.caller_id), str(call.callee_id)]
+    pair = [str(uid) for uid in (call.caller_id, call.callee_id) if uid is not None]
     return (
         Call.objects.select_for_update()
         .filter(Q(caller_id__in=pair) | Q(callee_id__in=pair), state__in=LIVE_STATES)
@@ -1021,7 +1021,7 @@ def _announce_ended(call: Call) -> None:
         "end_reason": call.end_reason,
         "duration_seconds": call.duration_seconds,
     }
-    for user_id in (call.caller_id, call.callee_id):
+    for user_id in filter(None, (call.caller_id, call.callee_id)):
         _safe(notify_user, user_id, SIGNAL_ENDED, payload)
 
     from .media_room import close_after_commit
