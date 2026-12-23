@@ -68,7 +68,7 @@ def notifications(monkeypatch):
     """Every notification request: ``(type, user_id, variables)``."""
     captured = []
 
-    def _request(notification_type, *, user_id, variables):
+    def _request(notification_type, *, user_id, variables, dedup_key=None):
         captured.append((notification_type, user_id, variables))
         return True
 
@@ -369,7 +369,8 @@ def test_a_key_whose_first_attempt_the_provider_failed_places_the_call_anew(
 ):
     with mock.patch.object(FakeProvider, step, side_effect=VideoProviderError("down")):
         assert _place(api_client, user, other_user, client_call_id="k1").status_code == 503
-    assert frames == [] and notifications == []
+    assert {t for _u, t, _p in frames} == {SIGNAL_ENDED} and notifications == []
+    frames.clear()
     again = _place(api_client, user, other_user, client_call_id="k1")
     assert again.status_code == 201 and again.data["token"]
     assert Call.objects.get(state=CallState.FAILED).client_call_id is None
@@ -387,7 +388,7 @@ class _Killed(BaseException):
         (services, "_stands_against_glare"),
         (FakeProvider, "ensure_call_room"),
         (FakeProvider, "mint_call_token"),
-        (services, "_hand_over_ring"),
+        (services, "_ring"),
     ],
     ids=["after-insert", "at-the-room", "at-the-grant", "at-the-ring"],
 )
@@ -405,6 +406,126 @@ def test_a_repeat_finishes_a_ring_the_first_attempt_died_before(
     assert Call.objects.count() == 1
     assert [t for _u, t, _p in frames] == [SIGNAL_INCOMING]
     assert [t for t, _u, _v in notifications] == ["call.incoming"]
+
+
+@pytest.fixture
+def ring_steps(settings):
+    """The steps of a ring in the order they happen, each with whether a
+    transaction (and so the row lock) was open. ``at`` runs code at a step."""
+    from stapel_core.comm import function, function_registry
+    from stapel_core.notifications import publish as publisher
+
+    class Steps(list):
+        at = {}
+        live = False
+
+        def reach(self, name):
+            self.append((name, connection.in_atomic_block))
+            self.at.get(name, lambda: None)()
+
+    steps = Steps()
+    steps.at = {}
+    name = "test.signalling_presence"
+
+    def _presence(payload):
+        steps.reach("presence")
+        return {"live": steps.live}
+
+    function(name)(_presence)
+    settings.STAPEL_COMM = {
+        **getattr(settings, "STAPEL_COMM", {}),
+        "SIGNAL_TRANSPORT": lambda *a, **k: steps.reach("frame"),
+    }
+    settings.STAPEL_VIDEO = {**settings.STAPEL_VIDEO, "CALL_PRESENCE_FUNCTION": name}
+    with mock.patch.object(publisher, "publish", lambda *a: steps.reach("push")):
+        yield steps
+    function_registry._providers.pop(name, None)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_frame_leaves_before_presence_is_asked_and_nothing_is_locked(
+    api_client, user, other_user, ring_steps
+):
+    """A slow presence service delays the push, not the ring or the answer."""
+    assert _place(api_client, user, other_user).status_code == 201
+    assert ring_steps == [("frame", False), ("presence", False), ("push", False)]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "live,step",
+    [(True, "frame"), (True, "presence"), (False, "frame"), (False, "presence"), (False, "push")],
+)
+def test_a_ring_cut_short_at_any_step_is_rung_by_the_repeat(
+    api_client, user, other_user, ring_steps, live, step
+):
+    def _die():
+        raise _Killed()
+
+    ring_steps.live, ring_steps.at = live, {step: _die}
+    with pytest.raises(_Killed):
+        _place(api_client, user, other_user, client_call_id="k1")
+    ring_steps.at = {}
+    ring_steps.clear()
+    for _ in range(2):
+        resp = _place(api_client, user, other_user, client_call_id="k1")
+        assert resp.status_code == 201
+    assert [name for name, _ in ring_steps] == (
+        ["frame", "presence"] if live else ["frame", "presence", "push"]
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_call_answered_while_presence_was_slow_is_not_pushed(
+    api_client, user, other_user, ring_steps
+):
+    ring_steps.at = {"presence": lambda: services.accept_call(
+        Call.objects.get(), other_user, "phone"
+    )}
+    resp = _place(api_client, user, other_user)
+    assert resp.data["call"]["state"] == CallState.ACCEPTED and resp.data["token"]
+    assert "push" not in [name for name, _ in ring_steps]
+
+
+def test_every_push_of_one_ring_carries_one_dedup_key(
+    api_client, user, other_user, monkeypatch
+):
+    """What the notifications consumer needs to deliver a repeated one once."""
+    asked = []
+    monkeypatch.setattr(
+        "stapel_core.notifications.request_notification",
+        lambda type, **kwargs: asked.append((type, kwargs["dedup_key"])) and False,
+    )
+    ids = {
+        _place(api_client, user, other_user, client_call_id="k1").data["call"]["id"]
+        for _ in range(2)
+    }
+    assert asked == [("call.incoming", *ids)] * 2
+
+
+def test_a_provider_failure_after_the_frame_closes_the_ringing_screens(
+    api_client, user, other_user, frames, monkeypatch
+):
+    """The push was refused, so a repeat goes through the provider again."""
+    monkeypatch.setattr(
+        "stapel_core.notifications.request_notification", lambda *a, **k: False
+    )
+    call_id = _place(
+        api_client, user, other_user, client_call_id="k1"
+    ).data["call"]["id"]
+    assert [t for _u, t, _p in frames] == [SIGNAL_INCOMING]
+    frames.clear()
+    with mock.patch.object(
+        FakeProvider, "mint_call_token", side_effect=VideoProviderError("down")
+    ):
+        assert _place(api_client, user, other_user, client_call_id="k1").status_code == 503
+    assert {u for u, _t, _p in frames} == {str(user.pk), str(other_user.pk)}
+    for _user, type, payload in frames:
+        assert type == SIGNAL_ENDED
+        assert payload == {
+            "call_id": call_id, "state": "failed", "end_reason": "provider_error",
+            "duration_seconds": 0,
+        }
 
 
 def test_a_repeat_sends_a_push_the_bus_refused(api_client, user, other_user, monkeypatch):
@@ -745,8 +866,34 @@ def test_a_repeat_racing_its_first_attempt_rings_once_under_real_concurrency(
             lambda: services._connect_caller(first, user, None, request),
             lambda: services._connect_caller(repeat, user, None, request),
         )
-        assert [t for _u, t, _p in frames] == [SIGNAL_INCOMING]
-        assert [t for t, _u, _v in notifications] == ["call.incoming"]
+        # Told apart by nothing: one overlay, and one push once deduplicated.
+        assert {(t, p["call_id"]) for _u, t, p in frames} == {
+            (SIGNAL_INCOMING, str(first.pk))
+        }
+        assert {(t, v["call_id"]) for t, _u, v in notifications} == {
+            ("call.incoming", str(first.pk))
+        }
+
+
+def test_accept_does_not_wait_for_presence_under_real_concurrency(
+    row_locks, api_client, user, other_user, ring_steps
+):
+    asked, answered = threading.Event(), threading.Event()
+    in_time = []
+
+    def _slow():
+        asked.set()
+        in_time.append(answered.wait(timeout=10))
+
+    ring_steps.at = {"presence": _slow}
+
+    def _accept():
+        assert asked.wait(timeout=10)
+        services.accept_call(Call.objects.get(), other_user, "phone")
+        answered.set()
+
+    _at_once(lambda: _place(api_client, user, other_user), _accept)
+    assert in_time == [True]
 
 
 # ── The caller gives up ────────────────────────────────────────────────────

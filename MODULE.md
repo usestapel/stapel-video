@@ -240,14 +240,19 @@ without one may be two devices, and only one may join. A client that sends none
 and loses the response recovers by reading the call (`GET /calls/active`) and
 posting to `/calls/{id}/token`, which serves the callee of an accepted call.
 
-**A key is spent by a call that rang.** `rung_at` is written with the row locked
-once the frame is sent and the bus has taken the push (or none was wanted). Until
-then a repeat runs the remaining steps, so an attempt that died halfway is
-finished and concurrent ones ring once. A crash after the push was handed over
-and before the write makes the repeat ring again, never not at all.
+**A key is spent by a call that rang.** The ring is the frame, then the question
+to presence, then the push, then `rung_at`; no lock is held meanwhile. Until
+`rung_at` is written a repeat runs the steps again, so an attempt that died at any
+of them is rung by the repeat. Doubles are harmless: a second frame names the same
+call, and both pushes carry the call id as `dedup_key`, which stapel-notifications
+0.29.0 and later delivers once. One case is left: for a callee whose push was
+suppressed the frame is the whole ring, and a frame is best effort. If the channel
+layer loses it, or a host with `ATOMIC_REQUESTS` dies between its commit and the
+send, no repeat rings again and `GET /calls/active` is what shows the call.
 
 **A provider failure** on `POST /calls`, `accept` or `token` is 503
-`video_call_provider_unavailable`. On `accept` the grant is minted before the
+`video_call_provider_unavailable`. On `POST /calls` the call becomes `failed` and
+both parties get `call.ended`, since the callee may already see it. On `accept` the grant is minted before the
 call is answered, so the call is still ringing, nobody was told, and accepting
 again works.
 
@@ -292,6 +297,12 @@ A departure while the call **rings** never ends it, whatever the setting: the
 ring has its own deadline. A `participant_left` or `room_finished` stamped before
 the answer and delivered after it is ignored too. The media server's stamps are
 whole seconds, so one from the second of the answer counts as after it.
+
+**Keep the media server's clock in sync with this service's (NTP).** If it runs
+behind by a second or more, a real departure in that much time after the answer
+looks like one from the ring and is ignored. The sweep then ends the call, at most
+`CALL_CONNECT_GRACE_SECONDS` plus one `CALL_SWEEP_INTERVAL_SECONDS` after the
+answer (plus the reconnect window, if set), and that time counts as duration.
 
 **Frames** on `video:user:<user_id>`:
 

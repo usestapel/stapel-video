@@ -38,9 +38,8 @@ MARKER_MISSED = "video.call.missed"
 MARKER_DECLINED = "video.call.declined"
 
 #: Which finished states earn a line. ``failed`` deliberately earns none: the
-#: callee was never told the call existed, and the caller was told by the 503
-#: — a thread line about it would be the first either party heard of a call
-#: that never happened.
+#: caller was told by the 503, and to the callee it is a call that at most
+#: flashed on a screen and never happened.
 _MARKERS = {
     CallState.ENDED: MARKER_ENDED,
     CallState.MISSED: MARKER_MISSED,

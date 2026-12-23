@@ -65,8 +65,20 @@ def notify_incoming(call) -> bool:
 
 def push_ring(call) -> bool:
     """:func:`notify_incoming`, answering whether the ring is taken care of:
-    the bus took the push, or none was wanted."""
-    return not _push_wanted(call) or _request(TYPE_INCOMING, call)
+    the bus took the push, or none was wanted.
+
+    Presence may take its time to answer, so whether the call still rings is
+    looked up after it.
+    """
+    from .models import Call, CallState
+
+    if not _push_wanted(call):
+        return True
+    if not Call.objects.filter(
+        pk=call.pk, state=CallState.RINGING, rung_at__isnull=True
+    ).exists():
+        return True
+    return _request(TYPE_INCOMING, call)
 
 
 def _push_wanted(call) -> bool:
@@ -127,11 +139,15 @@ def _callee_is_live(call) -> bool:
 def _request(notification_type: str, call) -> bool:
     from stapel_core.notifications import request_notification
 
+    # A ring may be asked for more than once (see services._ring).
+    options = {"dedup_key": str(call.id)} if notification_type == TYPE_INCOMING else {}
+
     return bool(
         request_notification(
             notification_type,
             user_id=str(call.callee_id),
             variables=_variables(notification_type, call),
+            **options,
         )
     )
 

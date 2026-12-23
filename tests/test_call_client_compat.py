@@ -272,7 +272,7 @@ def world(request, api_client, user, other_user, settings, monkeypatch):
     monkeypatch.setattr(services, "notify_user", world.send)
     monkeypatch.setattr(
         "stapel_core.notifications.request_notification",
-        lambda type, *, user_id, variables: world.pushes.append((type, user_id)) or True,
+        lambda type, *, user_id, **_: world.pushes.append((type, user_id)) or True,
     )
     yield world
     for name in ("test.compat_participants", "test.compat_system_message"):

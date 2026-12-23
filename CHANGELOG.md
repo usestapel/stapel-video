@@ -3,10 +3,12 @@
 ## [Unreleased]
 
 Minor. 1:1 call signalling: repeats, simultaneous calls, several devices and
-dropped connections. Migration `0005_call_signalling`: five nullable columns and
-a partial unique index, safe while the previous release is still running. **The
-index is not built concurrently, so writes to the calls table wait briefly while
-it is.** The provider seam, the presence meter and the egress path are unchanged.
+dropped connections. Migrations, both reversible and safe while the previous
+release is still running: `0005_call_signalling` adds five nullable columns (a
+brief exclusive lock, no rewrite); `0006_call_client_id_unique` builds a partial
+unique index `CONCURRENTLY` on PostgreSQL, so calls are read and written meanwhile.
+**0006 is not atomic** and waits for transactions already open on the table; if it
+is interrupted, run it again. The provider seam, the presence meter and the egress path are unchanged.
 Contract: `docs/schema.json` gains `client_call_id` on `CallCreateRequest` and an
 optional body on `decline`; `errors.json` gains
 `error.409.video_call_not_accepted` and `error.409.video_call_key_reused`.
@@ -27,6 +29,11 @@ All of these apply at default settings.
 - **A provider failure on `accept` or `/token` answers 503**
   `error.503.video_call_provider_unavailable` instead of 500, and a call whose
   accept failed is still ringing rather than answered without a token.
+- **A provider failure on `POST /calls` sends `call.ended`** (`failed` /
+  `provider_error`) to both parties, who may already have seen the call ring. It
+  sent nothing. There is still no thread line.
+- **The ring push carries the call id as `dedup_key`**, and is not sent for a call
+  that was answered or ended while presence was being asked.
 - **A connection dropping while the call rings no longer ends it.** The ring
   runs to its own deadline. A `participant_left` or `room_finished` from before
   the answer that arrives after it is ignored, and `ended_at` is never earlier

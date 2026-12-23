@@ -837,11 +837,16 @@ def expire_call(call: Call) -> bool:
 
 
 def _fail(call: Call, reason: str) -> None:
-    """Close a call nobody was rung for, and release its key for a retry."""
-    _terminate(
+    """Close a call that was not fully rung, and release its key for a retry.
+
+    Both parties are told: an earlier attempt may have sent the frame and then
+    failed on the push, and a client may have read the call as ringing.
+    """
+    if _terminate(
         call, CallState.FAILED, reason, from_states=LIVE_STATES,
         unchanged={"rung_at": None}, also={"client_call_id": None},
-    )
+    ):
+        _announce_ended(call)
 
 
 def _terminate(
@@ -941,28 +946,14 @@ def _announce_accepted(call: Call, session: str | None) -> None:
 
 
 def _ring(call: Call) -> None:
-    """Ring the callee, once per call, and record that it was done.
+    """Ring the callee and record that it was done.
 
-    ``rung_at`` is written in the transaction that hands the push over, with
-    the row locked: a concurrent repeat of the request waits and then finds it
-    done, and an attempt that dies in between leaves it NULL for the next one.
-    A push the bus did not take leaves it NULL as well. A call that is no
-    longer ringing is not rung.
-    """
-    with transaction.atomic():
-        row = Call.objects.select_for_update().filter(
-            pk=call.pk, state=CallState.RINGING, rung_at__isnull=True
-        ).first()
-        if row is not None and _hand_over_ring(call):
-            Call.objects.filter(pk=call.pk).update(rung_at=timezone.now())
-    _reread(call)
-
-
-def _hand_over_ring(call: Call) -> bool:
-    """Send the frame and the push. Returns whether the push is on its way.
-
-    The frame is best effort by contract, ``GET /calls/active`` repairs it, so
-    only a push that was wanted and refused counts as not rung.
+    The frame leaves first, and no lock is held at any step: presence and the
+    bus may be slow, and neither the ring nor an answer waits for them.
+    ``rung_at`` is written last, so an attempt that dies at any step leaves it
+    NULL and a repeat rings again, as does a push the bus did not take. Two
+    attempts may both get here: their frames name the same call, and their
+    pushes carry the same ``dedup_key``.
     """
     from ..conf import video_settings
 
@@ -979,17 +970,16 @@ def _hand_over_ring(call: Call) -> bool:
             "expires_at": ring_deadline(call).isoformat(),
         },
     )
-    if not video_settings.CALL_NOTIFY_ON_RING:
-        return True
-    from .notify import push_ring
+    rung = True
+    if video_settings.CALL_NOTIFY_ON_RING:
+        from .notify import push_ring
 
-    return bool(_safe(_in_savepoint, push_ring, call))
-
-
-def _in_savepoint(fn, *args):
-    """A database error inside *fn* must not take the outer transaction along."""
-    with transaction.atomic():
-        return fn(*args)
+        rung = _safe(push_ring, call)
+    if rung:
+        Call.objects.filter(pk=call.pk, rung_at__isnull=True).update(
+            rung_at=timezone.now()
+        )
+    _reread(call)
 
 
 def _announce_ended(call: Call) -> None:

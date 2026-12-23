@@ -191,7 +191,8 @@ class Call(models.Model):
     #: client sent none, which is what keeps the constraint below partial.
     client_call_id = models.CharField(max_length=64, null=True, blank=True)
 
-    #: When the callee was rung: the frame sent and the push taken by the bus.
+    #: When the callee was rung: the frame sent, and the push taken by the bus
+    #: or not wanted.
     #: NULL on a ringing call means the request that placed it did not get that
     #: far, and a repeat with the same ``client_call_id`` finishes the job.
     rung_at = models.DateTimeField(null=True, blank=True)
