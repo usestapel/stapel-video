@@ -18,6 +18,11 @@ Access control is unchanged.
   E-mail addresses and UUIDs are still suppressed wherever they stand. This decides
   only what is displayed.
 
+### Documentation
+
+- MODULE.md has a "Verified against" section: the media server and client versions that
+  0.16.0 was checked with on a real deployment, and what was not checked.
+
 ## [0.16.0] — 2026-12-23
 
 ### Upgrade

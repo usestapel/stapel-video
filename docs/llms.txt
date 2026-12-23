@@ -78,7 +78,7 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - notify_user — stapel_video.calls.realtime.notify_user
   Signal one of the four call facts (call.incoming / accepted / declined / ended) to one person — the one call for reaching a ringing client, instead of taking the channel layer or the wire envelope into your own hands. Best-effort by contract: the Call row is the truth and GET /calls/active is how a client that missed a frame recovers.
 - presentable_name — stapel_video.services.presentable_name
-  A name if others may see it, else "": one that contains an e-mail address, a phone number or a UUID, or is the user's id, is none. Call it before handing a name to the provider yourself.
+  A name if others may see it, else "": one that contains an e-mail address or a UUID, is as a whole a phone number, or is the user's id, is none. Call it before handing a name to the provider yourself.
 - pseudonymize_user — stapel_video.presence.pseudonymize_user
   Erase a person from the meter without destroying the meter: their user_id becomes a keyed digest, so counters and pair overlaps do not move. Already wired into the GDPR provider; deleting the spans instead silently restates closed periods.
 - purge_presence_spans — stapel_video.tasks.purge_presence_spans

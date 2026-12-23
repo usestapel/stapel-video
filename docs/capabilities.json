@@ -564,7 +564,7 @@
       "name": "presentable_name",
       "kind": "gate_function",
       "path": "stapel_video.services.presentable_name",
-      "intent": "A name if others may see it, else \"\": one that contains an e-mail address, a phone number or a UUID, or is the user's id, is none. Call it before handing a name to the provider yourself."
+      "intent": "A name if others may see it, else \"\": one that contains an e-mail address or a UUID, is as a whole a phone number, or is the user's id, is none. Call it before handing a name to the provider yourself."
     },
     {
       "name": "remove_participant",

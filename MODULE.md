@@ -630,9 +630,20 @@ answer to `HEAD /` serves the probe. A page on the same origin does not need the
 `Access-Control-Allow-Origin` header, and it does no harm there.
 
 `error_log /dev/null crit;` has a cost: for these locations nginx no longer logs
-failures to connect to the upstream, `limit_except` refusals or "auth request
-unexpected status", so watch the logs of the admission endpoint and of the media server
-instead. The line was verified on a live nginx: without it a failed request left one to
+failures to connect to the admission backend or the media server, `limit_except`
+refusals or "auth request unexpected status". A `limit_except` refusal and a failure to
+reach the admission backend show up in neither the endpoint's log nor the media
+server's. What is left to watch:
+
+- the proxy's status codes, in whatever metrics it exports: 403 is a refusal
+  (`limit_except` or the check), 500 means the check gave no verdict or was not reached,
+  502 or 504 on `/rtc` that the media server was not. `access_log off` keeps these
+  requests out of the access log too; a `log_format` with `$status` and `$uri`, and
+  without the query, keeps them countable;
+- the admission endpoint's own log, for requests that reached it. It names each kind of
+  problem once per ten minutes and process, not each request.
+
+The line was verified on a live nginx: without it a failed request left one to
 three lines carrying the token, with it none.
 
 - **Expose nothing else of the media server.** The proxy forwards the signalling
@@ -1255,6 +1266,24 @@ join. What is *not* supported is the half-configured middle — the substrate
 installed and the transport unset, where the socket accepts clients and
 delivers nothing. That is `stapel_video.W005` at boot rather than a lobby that
 looks live and is not.
+
+## Verified against
+
+The library's tests use a stand-in for the media server. Real-deployment checks of
+0.16.0 were made with LiveKit server 1.10.0 and 1.14.1 and livekit-client 2.22.2:
+
+- `proxy` mode: join, calls, the signal socket renewed after a network drop, and an old
+  token refused with 403.
+- `webhook` mode: an old token can connect and is removed 48–119 ms later, having
+  received 239–8263 bytes of media before the removal; after the call ended, 0 bytes.
+- Default mode: a call with media both ways.
+
+Not checked on a real deployment: SIP, egress and agent participants, and a late join
+through the API after the end of a call in `webhook` mode.
+
+Two observations about the media server, not about this library: LiveKit 1.10.0 kept
+UDP sockets and CPU in use after rooms closed; 1.14.1 releases the sockets but stays
+busy for about four minutes after a call.
 
 ## Anti-patterns
 
