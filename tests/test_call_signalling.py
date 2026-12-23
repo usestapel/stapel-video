@@ -476,6 +476,20 @@ def test_a_ring_cut_short_at_any_step_is_rung_by_the_repeat(
 
 
 @pytest.mark.django_db(transaction=True)
+def test_the_ring_survives_presence_timing_out(
+    api_client, user, other_user, ring_steps
+):
+    def _time_out():
+        assert ring_steps[0] == ("frame", False)
+        raise TimeoutError("presence did not answer")
+
+    ring_steps.at = {"presence": _time_out}
+    assert _place(api_client, user, other_user).status_code == 201
+    assert [name for name, _ in ring_steps] == ["frame", "presence", "push"]
+    assert Call.objects.get().rung_at is not None
+
+
+@pytest.mark.django_db(transaction=True)
 def test_a_call_answered_while_presence_was_slow_is_not_pushed(
     api_client, user, other_user, ring_steps
 ):
@@ -878,10 +892,12 @@ def test_a_repeat_racing_its_first_attempt_rings_once_under_real_concurrency(
 def test_accept_does_not_wait_for_presence_under_real_concurrency(
     row_locks, api_client, user, other_user, ring_steps
 ):
+    """Presence hangs until the call has been answered: the frame is out."""
     asked, answered = threading.Event(), threading.Event()
     in_time = []
 
     def _slow():
+        assert ring_steps == [("frame", False), ("presence", False)]
         asked.set()
         in_time.append(answered.wait(timeout=10))
 
@@ -1360,6 +1376,32 @@ def test_w009_a_window_needs_a_sweeper(settings, window, schedule, warns):
     settings.CELERY_BEAT_SCHEDULE = schedule
     found = [m.id for m in check_reconnect_window_has_a_sweeper(None)]
     assert found == (["stapel_video.W009"] if warns else [])
+
+
+@pytest.mark.parametrize(
+    "installed,push,warns",
+    [
+        ("0.28.4", True, True), ("0.29.0", True, False), ("1.0.0", True, False),
+        (None, True, False), ("0.28.4", False, False),
+    ],
+)
+def test_w010_the_ring_push_needs_a_consumer_that_deduplicates(
+    settings, monkeypatch, installed, push, warns
+):
+    from importlib import metadata
+
+    from stapel_video.checks import check_notifications_deduplicates_the_ring
+
+    def _version(name):
+        assert name == "stapel-notifications"
+        if installed is None:
+            raise metadata.PackageNotFoundError(name)
+        return installed
+
+    monkeypatch.setattr(metadata, "version", _version)
+    settings.STAPEL_VIDEO = {**settings.STAPEL_VIDEO, "CALL_NOTIFY_ON_RING": push}
+    found = [m.id for m in check_notifications_deduplicates_the_ring(None)]
+    assert found == (["stapel_video.W010"] if warns else [])
 
 
 def test_a_read_closes_the_window_without_a_sweeper(api_client, user, other_user, settled):

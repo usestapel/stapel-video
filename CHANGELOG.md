@@ -5,13 +5,26 @@
 Minor. 1:1 call signalling: repeats, simultaneous calls, several devices and
 dropped connections. Migrations, both reversible and safe while the previous
 release is still running: `0005_call_signalling` adds five nullable columns (a
-brief exclusive lock, no rewrite); `0006_call_client_id_unique` builds a partial
-unique index `CONCURRENTLY` on PostgreSQL, so calls are read and written meanwhile.
-**0006 is not atomic** and waits for transactions already open on the table; if it
-is interrupted, run it again. The provider seam, the presence meter and the egress path are unchanged.
+brief exclusive lock, no rewrite) and `0006_call_client_id_unique` a partial
+unique index (see Upgrade). The provider seam, the presence meter and the egress
+path are unchanged.
 Contract: `docs/schema.json` gains `client_call_id` on `CallCreateRequest` and an
 optional body on `decline`; `errors.json` gains
 `error.409.video_call_not_accepted` and `error.409.video_call_key_reused`.
+
+### Upgrade
+
+- **Migration 0006 is not atomic.** On PostgreSQL it builds the index
+  `CONCURRENTLY`: reads and writes continue, and it waits for open transactions.
+  An interrupted build leaves an INVALID index, which re-running the migration
+  replaces; `\d video_call` marks it `INVALID`, and so does
+  `SELECT indisvalid FROM pg_index WHERE indexrelid = 'video_call_uniq_client_id'::regclass`
+  (`f`).
+- **stapel-notifications 0.29.0 or later**, wherever it runs, if clients send
+  `client_call_id`: an older one ignores the `dedup_key` of the ring push, and a
+  retried call can notify a phone twice. This package only publishes to the bus
+  and cannot require it; `stapel_video.W010` warns where an older one is
+  installed in the same environment.
 
 ### Behaviour changes
 

@@ -245,7 +245,9 @@ to presence, then the push, then `rung_at`; no lock is held meanwhile. Until
 `rung_at` is written a repeat runs the steps again, so an attempt that died at any
 of them is rung by the repeat. Doubles are harmless: a second frame names the same
 call, and both pushes carry the call id as `dedup_key`, which stapel-notifications
-0.29.0 and later delivers once. One case is left: for a callee whose push was
+0.29.0 and later delivers once. That version is a requirement on whatever
+consumes the bus, not a dependency of this package; `stapel_video.W010` warns
+where an older one is installed alongside. One case is left: for a callee whose push was
 suppressed the frame is the whole ring, and a frame is best effort. If the channel
 layer loses it, or a host with `ATOMIC_REQUESTS` dies between its commit and the
 send, no repeat rings again and `GET /calls/active` is what shows the call.

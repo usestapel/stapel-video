@@ -525,6 +525,46 @@ def check_reconnect_window_has_a_sweeper(app_configs, **kwargs):
     ]
 
 
+#: The first stapel-notifications that honours ``dedup_key`` on a request.
+NOTIFICATIONS_DEDUP_SINCE = (0, 29)
+
+
+@checks.register(checks.Tags.compatibility)
+def check_notifications_deduplicates_the_ring(app_configs, **kwargs):
+    """W010: a repeated ring push would be delivered twice.
+
+    A keyed ``POST /calls`` that is retried may ask for the ring push again,
+    with the call id as ``dedup_key``. An older stapel-notifications ignores the
+    key and shows a second banner.
+
+    The request crosses the bus, so this package neither imports nor requires
+    the consumer. Its version is visible only where both are installed in one
+    environment; a consumer that runs elsewhere is not checked.
+    """
+    import re
+    from importlib import metadata
+
+    from .conf import video_settings
+
+    if not video_settings.CALL_NOTIFY_ON_RING:
+        return []
+    try:
+        installed = metadata.version("stapel-notifications")
+    except metadata.PackageNotFoundError:
+        return []
+    release = re.match(r"(\d+)\.(\d+)", installed)
+    if release is None or tuple(map(int, release.groups())) >= NOTIFICATIONS_DEDUP_SINCE:
+        return []
+    return [
+        checks.Warning(
+            f"stapel-notifications {installed} ignores dedup_key, so a retried "
+            "POST /calls can push the same incoming call to a phone twice.",
+            hint="Upgrade stapel-notifications to 0.29.0 or later.",
+            id="stapel_video.W010",
+        )
+    ]
+
+
 @checks.register(checks.Tags.compatibility)
 def check_call_client_url_is_reachable_by_a_browser(app_configs, **kwargs):
     """W007: the address the browser is handed is the one only we can reach.
