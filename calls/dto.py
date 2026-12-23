@@ -115,20 +115,28 @@ class CallCreateRequest:
         client_session_id: A stable per-browser id, exactly as on
             ``JoinRequest``: it makes the connection identity deterministic so
             a reload evicts its own pre-reload ghost instead of leaving one.
+        client_call_id: The client's own idempotency key for this call, unique
+            per caller, at most 64 characters. Repeating a request with the
+            same key answers the call the first one placed instead of ringing
+            again; ``token`` and ``url`` are empty when that call is over. A
+            different callee, thread or media under the same key is refused.
     """
 
     callee_id: str
     thread_key: str = ""
     media: str = "video"
     client_session_id: Optional[str] = None
+    client_call_id: Optional[str] = None
 
 
 @dataclass
 class CallSessionRequest:
-    """Accept a call, or re-mint its token.
+    """Accept or decline a call, or re-mint its token.
 
     Attributes:
-        client_session_id: See ``CallCreateRequest``.
+        client_session_id: See ``CallCreateRequest``. Accept may be repeated
+            safely only with one. Accept and decline
+            echo it to the callee's own devices as ``answered_by_session``.
     """
 
     client_session_id: Optional[str] = None

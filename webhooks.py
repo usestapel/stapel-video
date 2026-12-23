@@ -37,10 +37,11 @@ logger = logging.getLogger(__name__)
 BUILTIN_WEBHOOK_HANDLERS: dict[str, str] = {
     "egress_ended": "stapel_video.webhooks.handle_egress_ended",
     "egress_updated": "stapel_video.webhooks.handle_egress_ended",
-    "participant_joined": "stapel_video.presence.handle_participant_joined",
+    "participant_joined": "stapel_video.webhooks.handle_participant_joined",
     # NOT presence.handle_participant_left directly, since 0.11.0: a departure
-    # is now two facts (a span closes, and a 1:1 call ends), and this entry is
-    # where they are composed. Composing INSIDE the builtin rather than by
+    # is now two facts (a span closes, and a 1:1 call loses a party), and this
+    # entry is where they are composed. A join is the same pair in reverse.
+    # Composing INSIDE the builtin rather than by
     # runtime registration is deliberate — register_webhook_handler outranks a
     # host's WEBHOOK_HANDLERS overlay, and a library must not win that
     # argument with its own host. A host that replaces this entry replaces
@@ -169,17 +170,36 @@ def handle_egress_ended(parsed: dict) -> None:
         )
 
 
+def handle_participant_joined(parsed: dict) -> None:
+    """A connection began: open its presence span, then tell its call.
+
+    The span first, for the reason in :func:`handle_participant_left`. An
+    answered call waiting out a dropped party stops waiting once both are in
+    the room.
+    """
+    from . import presence
+
+    presence.handle_participant_joined(parsed)
+
+    room_key = str((parsed.get("room") or {}).get("name") or "")
+    if room_key:
+        from .calls.services import note_return
+
+        note_return(room_key)
+
+
 def handle_participant_left(parsed: dict) -> None:
-    """A connection ended: close its presence span, and end its call.
+    """A connection ended: close its presence span, and note it on its call.
 
     Two facts, one event, in a fixed order. The span first, because it is the
-    meter and the meter is what money is computed from; the call second,
-    because ending it fans out frames and writes a chat line, and none of that
-    should be able to cost a metering row if it throws.
+    meter and the meter is what money is computed from; the call second, and
+    nothing about it should be able to cost a metering row if it throws.
 
-    In a 1:1 call either party leaving ends it — there is nobody left to talk
-    to — so no roster count is consulted. That is the difference from a
-    conference, where one departure is an ordinary event.
+    The departure ends an answered call at once, since there is nobody left to
+    talk to, unless ``CALL_RECONNECT_GRACE_SECONDS`` gives the party time to
+    come back: the same event arrives for a page reload and a network
+    handover. A call that is still ringing is not affected, and neither is an
+    answered one by a departure that happened while it rang.
     """
     from . import presence
 
@@ -188,14 +208,9 @@ def handle_participant_left(parsed: dict) -> None:
     room_key = str((parsed.get("room") or {}).get("name") or "")
     if not room_key:
         return
-    from .calls.models import CallEndReason
-    from .calls.services import close_from_room
+    from .calls.services import note_departure
 
-    close_from_room(
-        room_key,
-        at=parsed.get("event_ts"),
-        reason=CallEndReason.REMOTE_LEFT,
-    )
+    note_departure(room_key, at=parsed.get("event_ts"))
 
 
 def handle_room_finished(parsed: dict) -> None:
@@ -234,6 +249,7 @@ __all__ = [
     "get_webhook_handler",
     "get_webhook_handlers",
     "handle_egress_ended",
+    "handle_participant_joined",
     "handle_participant_left",
     "handle_room_finished",
     "register_webhook_handler",

@@ -400,11 +400,12 @@ def test_decline_is_terminal(api_client, user, other_user):
     assert resp.status_code == 200
     assert resp.data["state"] == CallState.DECLINED
     assert resp.data["end_reason"] == CallEndReason.DECLINED
-    # And nothing moves it again.
+    # And nothing moves it again: a repeat reads the same terminal row.
     again = _client(api_client, other_user).post(
         reverse("video-call-decline", args=[call_id]), {}, format="json"
     )
-    assert again.status_code == 409
+    assert again.status_code == 200
+    assert again.data == resp.data
     accept = _client(api_client, other_user).post(
         reverse("video-call-accept", args=[call_id]), {}, format="json"
     )
@@ -432,7 +433,8 @@ def test_hangup_records_the_duration_once(api_client, user, other_user):
     again = _client(api_client, other_user).post(
         reverse("video-call-hangup", args=[call_id]), {}, format="json"
     )
-    assert again.status_code == 409
+    assert again.status_code == 200
+    assert again.data == resp.data
     assert Call.objects.get(pk=call_id).ended_at == first_ended_at
     assert call.pk == uuid.UUID(call_id)
 

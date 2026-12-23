@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import logging
 
-from .models import CallState
+from .models import CallEndReason, CallState
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,13 @@ _MARKERS = {
 
 
 def call_body(call) -> str:
-    """The message body for a finished call, or "" when it deserves none."""
+    """The message body for a finished call, or "" when it deserves none.
+
+    A call that gave way to a simultaneous one gets none: the call that stood
+    writes the line for both.
+    """
+    if call.end_reason == CallEndReason.GLARE:
+        return ""
     marker = _MARKERS.get(call.state)
     if marker is None:
         return ""

@@ -409,6 +409,22 @@
     "owner": "stapel_video"
   },
   {
+    "code": "error.409.video_call_key_reused",
+    "status": 409,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "This client_call_id was already used for a different call",
+    "owner": "stapel_video"
+  },
+  {
+    "code": "error.409.video_call_not_accepted",
+    "status": 409,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "Accept the call before joining it",
+    "owner": "stapel_video"
+  },
+  {
     "code": "error.409.video_call_state",
     "status": 409,
     "params": [],

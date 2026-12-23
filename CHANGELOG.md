@@ -1,5 +1,94 @@
 # Changelog
 
+## [Unreleased]
+
+Minor. 1:1 call signalling: repeats, simultaneous calls, several devices and
+dropped connections. Migration `0005_call_signalling`: five nullable columns and
+a partial unique index, safe while the previous release is still running. **The
+index is not built concurrently, so writes to the calls table wait briefly while
+it is.** The provider seam, the presence meter and the egress path are unchanged.
+Contract: `docs/schema.json` gains `client_call_id` on `CallCreateRequest` and an
+optional body on `decline`; `errors.json` gains
+`error.409.video_call_not_accepted` and `error.409.video_call_key_reused`.
+
+### Behaviour changes
+
+All of these apply at default settings.
+
+- **The callee gets no media token before accepting.** `POST /calls/{id}/token`
+  answers a ringing callee 409 `error.409.video_call_not_accepted`. The caller
+  may still renew theirs.
+- **A repeated `accept` with the same `client_session_id` answers 200** with a
+  fresh token. Every other second accept is 409, as before. A retry-safe accept
+  requires a session id from the client.
+- **`decline` and `hangup` of a call that is already over answer 200** with the
+  row, whoever or whatever ended it. They were 409. `decline` of an accepted
+  call still is.
+- **A provider failure on `accept` or `/token` answers 503**
+  `error.503.video_call_provider_unavailable` instead of 500, and a call whose
+  accept failed is still ringing rather than answered without a token.
+- **A connection dropping while the call rings no longer ends it.** The ring
+  runs to its own deadline. A `participant_left` or `room_finished` from before
+  the answer that arrives after it is ignored, and `ended_at` is never earlier
+  than `answered_at`.
+- **`accept` and `decline` also reach the callee's own stream**, as
+  `call.accepted` / `call.declined` with `answered_by_session`, so the callee's
+  other devices stop ringing.
+- **A caller who hangs up while it rings now causes a `call.missed`
+  notification**, of the same type and shape as a ring that timed out. The
+  state stays `ended` / `hangup`. So does a room the media server closes while
+  the call rings.
+- **New `end_reason` `glare`.** Two calls placed at the same instant used to
+  leave two rings neither of which could be answered; the earlier one now
+  stands. The other is closed for both parties, writes no thread line and causes
+  no missed-call notification, and its placer is answered 409 busy.
+- **A ring past its deadline keeps nobody busy**, swept or not: `POST /calls`
+  and `accept` expire it and go on. They answered 409 busy.
+- **A call that ended while its room was being provisioned does not ring**, and
+  `POST /calls` answers it with an empty `token` and `url`. It rang, and came
+  with a token.
+- **The sweeper counts people, not connections.** A call with one person in it
+  on two devices is closed as `reconciled`.
+- **The built-in `participant_joined` handler is
+  `stapel_video.webhooks.handle_participant_joined`**, which wraps the presence
+  one. A host that replaced the entry keeps its own; with a reconnect window it
+  should call `calls.services.note_return` too.
+
+### Added
+
+- `client_call_id` on `POST /calls`: an optional idempotency key per caller. It
+  is spent only by a call that rang: a repeat finishes an attempt that died
+  halfway, and after a 503 it places the call anew. Reused for another callee,
+  thread or media it is refused with 409 `error.409.video_call_key_reused`.
+- `CALL_RECONNECT_GRACE_SECONDS` (0): how long an answered call waits for a
+  dropped party to come back. 0 ends it at once, as before; 20 is recommended
+  for mobile clients. MODULE.md § 4b-1 states what a window costs.
+- `stapel_video.W009`: a reconnect window is set and the beat schedule does not
+  run the call sweep, or runs it less often than the window.
+- `CALL_NOTIFY_WHEN_LIVE` (off): push the ring to a callee who has a live
+  session on some device. Off keeps the previous behaviour.
+- `CALL_INCOMING_URL` (empty): the link of the ring push, sent as `push_url` and
+  `url`. Set it to the host's call screen, e.g. `/calls/{call_id}`; it then
+  outranks the `link` declared on the notification type.
+- `expires_at` on both call notifications; `state` and `end_reason` on
+  `call.missed`.
+- `tests/test_call_client_compat.py`: the released web client's flows, replayed
+  against this server.
+- CI job `postgres`: the suite on PostgreSQL, where the simultaneous-call tests
+  run for real.
+
+### Fixed
+
+- `duration_seconds` on the end frame when the hangup's own copy of the call
+  predated the accept.
+
+### Known limits
+
+- There is no push-cancel: a ringing notification already delivered to a device
+  is not withdrawn when the call ends.
+- `call_id` and `expires_at` are sent as notification variables but do not reach
+  the device payload until stapel-notifications forwards them.
+
 ## [0.14.2] — 2026-12-02
 
 Contract artifacts regenerated under stapel-core 0.100.0; floor raised. The

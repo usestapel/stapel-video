@@ -192,7 +192,7 @@ async def test_an_unknown_room_is_refused_not_guessed():
 async def test_a_waiting_guest_arrives_as_a_v1_envelope():
     """The exact frame ``@stapel/realtime``'s decodeFrame accepts.
 
-    Asserted key by key, including ``v`` and ``stream``: a bare
+    Asserted for the keys the client reads, including ``v`` and ``stream``: a bare
     ``{"type": "lobby.waiting", …}`` — what this module sent until 0.9.0 — is
     dropped by the client, and the panel that drops it shows an empty lobby
     while the server believes it announced somebody.
@@ -207,11 +207,11 @@ async def test_a_waiting_guest_arrives_as_a_v1_envelope():
         {"participant_id": "p1", "user_id": "u1", "user_name": "Ada"},
     )
     frame = await comm.receive_json_from(timeout=5)
-    assert frame == {
-        "v": 1,
-        "type": "lobby.waiting",
-        "stream": lobby_stream(ctx["code"]),
-        "payload": {"participant_id": "p1", "user_id": "u1", "user_name": "Ada"},
+    assert frame["v"] == 1
+    assert frame["type"] == "lobby.waiting"
+    assert frame["stream"] == lobby_stream(ctx["code"])
+    assert frame["payload"] == {
+        "participant_id": "p1", "user_id": "u1", "user_name": "Ada"
     }
     # Ephemeral, structurally: no seq means no journal, and no mode flag to
     # get wrong. The lobby has no history and the REST read is the truth.
@@ -311,7 +311,11 @@ async def test_the_socket_is_read_only_for_the_client():
 
 @pytest.mark.django_db(transaction=True)
 async def test_hello_is_answered_with_an_ephemeral_welcome():
-    """The substrate's resume handshake, degenerate: nothing to replay."""
+    """The substrate's resume handshake, degenerate: nothing to replay.
+
+    ``ephemeral`` is what this module chose by its consumer's base class. The
+    rest of the payload is stapel-realtime's to extend.
+    """
     ctx = await database_sync_to_async(_make_room)(True)
     comm, connected, _ = await _connect(ctx["code"], ctx["guest_token"])
     assert connected
@@ -319,7 +323,7 @@ async def test_hello_is_answered_with_an_ephemeral_welcome():
     await comm.send_json_to({"v": 1, "type": "hello", "payload": {}})
     frame = await comm.receive_json_from(timeout=5)
     assert frame["type"] == "welcome"
-    assert frame["payload"] == {"ephemeral": True}
+    assert frame["payload"]["ephemeral"] is True
     assert frame["stream"] == lobby_stream(ctx["code"])
     await comm.disconnect()
 

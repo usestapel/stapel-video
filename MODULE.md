@@ -72,6 +72,8 @@
   authenticated scope, so the consumer cannot name somebody else's ring and
   there is no comparison for a future edit to drop. No credential ever rides
   these frames — the callee's token comes back from `POST /calls/{id}/accept`.
+  The full contract (states, repeats, glare, the reconnect window, payloads) is
+  § 4b-1.
   A push (`call.incoming` / `call.missed`, through
   `stapel_core.notifications.request_notification`) is the other half: the
   socket reaches a browser that is open, a push reaches a phone in a pocket.
@@ -204,6 +206,120 @@ the shipped `stapel_video.calls.authorize.allow_any` — which exists so that
 "anybody may ring anybody" is a line somebody signed rather than a default
 nobody chose.
 
+### 4b-1. The call state machine and its rules
+
+| From | To | By | `end_reason` |
+|---|---|---|---|
+| — | `ringing` | `POST /calls` | |
+| `ringing` | `accepted` | callee, `accept` | |
+| `ringing` | `declined` | callee, `decline` | `declined` |
+| `ringing` | `missed` | the ring deadline | `ring_timeout` |
+| `ringing` | `ended` | a simultaneous call that stands | `glare` |
+| `ringing` | `failed` | the provider refusing the room or grant | `provider_error` |
+| `ringing`, `accepted` | `ended` | either party, `hangup` | `hangup` |
+| `ringing`, `accepted` | `ended` | the media server closing the room | `room_finished` |
+| `accepted` | `ended` | a departure (one that outlasts the reconnect window, if set) | `remote_left` |
+| `accepted` | `ended` | the sweeper: no room, or a party missing | `reconciled` |
+| `accepted` | `ended` | the sweeper, `CALL_MAX_DURATION_SECONDS` | `max_duration` |
+
+**Who may hold a token.** The caller from `POST /calls` on. The callee from
+`accept` on: `POST /calls/{id}/token` answers a ringing callee 409
+`error.409.video_call_not_accepted`, because a token opens the media room.
+
+**Repeats are answered, not refused.** No repeat sends a second frame, push or
+thread line.
+
+| Request | Repeated |
+|---|---|
+| `accept` | 200 with a fresh token if it carries the same `client_session_id` as the accept that answered. Any other: 409 `video_call_state` |
+| `decline`, `hangup` | 200 with the row, for any call that is over. `decline` of an accepted call: 409 |
+| `POST /calls` with a `client_call_id` | 201 with the first call. A live one has a fresh token, and is rung if the first attempt never got that far; a finished one has `token: ""`, `url: ""`. After a 503 the same key places the call anew. A key that lost a glare: 409 busy. Another callee, thread or media under the key: 409 `video_call_key_reused`. At most 64 characters, unique per caller |
+
+**A retry-safe accept requires a session id from the client.** Two accepts
+without one may be two devices, and only one may join. A client that sends none
+and loses the response recovers by reading the call (`GET /calls/active`) and
+posting to `/calls/{id}/token`, which serves the callee of an accepted call.
+
+**A key is spent by a call that rang.** `rung_at` is written with the row locked
+once the frame is sent and the bus has taken the push (or none was wanted). Until
+then a repeat runs the remaining steps, so an attempt that died halfway is
+finished and concurrent ones ring once. A crash after the push was handed over
+and before the write makes the repeat ring again, never not at all.
+
+**A provider failure** on `POST /calls`, `accept` or `token` is 503
+`video_call_provider_unavailable`. On `accept` the grant is minted before the
+call is answered, so the call is still ringing, nobody was told, and accepting
+again works.
+
+**Glare.** Two creates at the same instant can both pass the busy gate, since
+neither sees the other's row. Of two live calls sharing a person the one that
+stands is the answered one, else the earlier `started_at`, else the lower id.
+The other is closed as `ended` / `glare`, both its parties get `call.ended`, it
+leaves no thread line and no missed-call push, and its placer is answered 409
+busy (or, if already answered 201, learns it from the frame). Decided after the
+insert commits and again on `accept`, with the rows locked in primary-key order.
+
+**A departure, and the reconnect window.** By default `participant_left` ends
+an answered call at once. A page reload and a network handover send the same
+event, so a host can give the party time to return with
+`CALL_RECONNECT_GRACE_SECONDS` (20 is recommended for mobile clients: longer
+than either, shorter than `CALL_CONNECT_GRACE_SECONDS`). The departure then
+opens a window. It closes when both people are in the room again, on
+`participant_joined` or at the next sweep; two connections of one person are one
+person. Still short when it has passed ends the call with `ended_at` set to the
+departure, so the wait is not counted as conversation. Without a sweeper the
+next read of the call, or the next attempt to call either party, closes it. No
+call is ended on a recorded departure without reading the roster first. For a provider with no `list_participants` the
+presence meter's open spans stand in for the roster.
+
+What a window costs: for up to the window plus one
+`CALL_SWEEP_INTERVAL_SECONDS` the remaining party sees a frozen peer, and both
+parties read as busy to a third caller. For a departure right after `accept`
+the wait lasts at least until `CALL_CONNECT_GRACE_SECONDS` have passed.
+
+Never waiting, whatever the setting: `hangup`; `room_finished` (when both have
+left, the media server's own empty-room timeout can end the call first); and
+either party placing a new call, which ends the abandoned one if the roster is
+still short and the new call can be placed.
+
+**The window needs the sweeper**, on a cadence shorter than the window:
+`get_video_beat_schedule()`, or `manage.py video_sweep_calls` from cron.
+`stapel_video.W009` warns when the window is on and `CELERY_BEAT_SCHEDULE` has no
+such entry or a slower one. A host with no beat schedule is not checked, because
+its cron is not visible from here.
+
+A departure while the call **rings** never ends it, whatever the setting: the
+ring has its own deadline. A `participant_left` or `room_finished` stamped before
+the answer and delivered after it is ignored too. The media server's stamps are
+whole seconds, so one from the second of the answer counts as after it.
+
+**Frames** on `video:user:<user_id>`:
+
+| Type | To | Payload |
+|---|---|---|
+| `call.incoming` | callee | `call_id`, `caller_id`, `thread_key`, `media`, `started_at`, `expires_at` |
+| `call.accepted` | caller | `call_id`, `answered_at` |
+| `call.accepted` | callee, every device | the same + `answered_by_session` |
+| `call.declined` | caller | `call_id` |
+| `call.declined` | callee, every device | the same + `answered_by_session` |
+| `call.ended` | both | `call_id`, `state`, `end_reason`, `duration_seconds` |
+
+`answered_by_session` is the `client_session_id` sent with `accept` / `decline`,
+or null. A callee's device with a different session of its own stops ringing.
+The caller's frame does not carry it.
+
+**Notifications** (`call.incoming`, `call.missed`, both to the callee).
+`call.missed` goes out for every ring that ended unanswered without the callee
+refusing it: a timeout, the caller hanging up, the room closing. Variables:
+`call_id`, `caller_id`, `caller_name`, `thread_key`, `media`, `expires_at` (the
+ring's deadline); `call.incoming` adds `push_url` and `url` when the host set
+`CALL_INCOMING_URL`; `call.missed` adds `state` and `end_reason`.
+
+**Known gap:** a push already delivered cannot be withdrawn, because
+stapel-notifications has no cancel, and its push channel forwards a fixed set
+of keys, so `call_id` and `expires_at` reach templates and not the device's
+`data`. `data.url` does reach it.
+
 ### 4c. The thread line — `CALL_THREAD_MESSAGE_FUNCTION` (comm Function name)
 
 A finished call writes one system line into its thread through this Function
@@ -220,12 +336,17 @@ field ever arrives.
 
 ### 4d. The push suppressor — `CALL_PRESENCE_FUNCTION` (comm Function name)
 
-Before the `call.incoming` push goes out, this Function is asked whether the
+With `CALL_NOTIFY_WHEN_LIVE` off (the default), before the `call.incoming` push
+goes out this Function is asked whether the
 callee has a live realtime session (`realtime.is_live`, stapel-realtime 0.2.0).
 `{"live": true}` skips the push: the person is looking at a browser that is
 already drawing the ring overlay, and a banner beside it is the same call
 arriving twice. Asked with no `family`, because any open page of the app draws
 that overlay.
+
+The answer covers all of a person's devices together, so one open desktop tab
+also keeps their phone silent. `CALL_NOTIFY_WHEN_LIVE = True` pushes on every
+ring and asks nobody.
 
 It is a Function and not an import for the reason the whole seam exists: only
 the process holding the socket knows, and an import would answer from whichever
@@ -474,6 +595,13 @@ environment variable -> default. Read lazily at call time.
 | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `""` | tuning (default provider) |
 | `JOIN_TOKEN_TTL_SECONDS` | `3600` | tuning |
 | `EGRESS_S3_*` | `""` | tuning (default-provider egress store) |
+| `CALL_RING_TIMEOUT_SECONDS` | `45` | **axis** — how long a call rings |
+| `CALL_MAX_DURATION_SECONDS` | `7200` | **axis** — the longest an answered call may run |
+| `CALL_CONNECT_GRACE_SECONDS` | `30` | tuning — how long after `accept` the sweeper leaves a call alone |
+| `CALL_RECONNECT_GRACE_SECONDS` | `0` | **axis** — how long a dropped connection has to come back; `0` ends the call on the departure, `20` is recommended for mobile clients |
+| `CALL_NOTIFY_ON_RING` | `True` | **axis** — master switch of the ring push |
+| `CALL_NOTIFY_WHEN_LIVE` | `False` | **axis** — push the ring to a callee with a live session too |
+| `CALL_INCOMING_URL` | `""` | where the ring push leads: a format string over `call_id`, `caller_id`, `thread_key`, `media` (e.g. `/calls/{call_id}`), or a callable `(call) -> str`. Empty sends no link; set, it outranks the `link` declared on the notification type |
 | `WEBHOOK_HANDLERS` | `{}` | **merge** over the builtins (`None` removes), guarded by E010; never read from env |
 | `PRESENCE_SWEEP_INTERVAL_SECONDS` | `60` | tuning — also the worst-case over-count of a lost departure |
 | `PRESENCE_SPAN_RETENTION_DAYS` | `400` | tuning (`None` = keep forever), guarded by W004 |
@@ -482,10 +610,10 @@ environment variable -> default. Read lazily at call time.
 | `USAGE_AUTHORIZER` | `…usage.staff_only_authorizer` | seam (dotted path), the no-workspaces fallback gate, guarded by E011 |
 | `USAGE_THROTTLE` | `60/min` | tuning — rate for this module's own `video-scope-usage` throttle scope |
 
-`VIDEO_PROVIDER`, `DEFAULT_ACCESS_LEVEL` and `DEFAULT_ADMIT_REQUIRED` are the
-three CTO-facing **config axes** (capability-config.md §16), surfaced in
+The rows marked **axis**, and `CALL_AUTHORIZER` (§ 4b), are the CTO-facing
+**config axes** (capability-config.md §16), surfaced in
 `docs/capabilities.json`. They are behavioral, not gating: they change what a
-room does, not which endpoints exist.
+room or a call does, not which endpoints exist.
 
 ### Serializer seams (`views.py`)
 

@@ -17,15 +17,20 @@ Thin, testable functions the views call. Three rules hold everywhere in here:
    truth. The reverse — a hangup that 500s because a chat service is down —
    would be the library deciding that its own bookkeeping outranks the user's
    button.
+4. **A repeated request is answered, not refused.** Decline, hangup, an accept
+   that names its device and a keyed create return the state the first attempt
+   reached, without a second frame, push or thread line.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from datetime import timedelta
 
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import DateTimeField, Q, Value
+from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 
 from ..providers import VideoProviderError, get_video_provider
@@ -53,6 +58,10 @@ class CallBusy(Exception):
     """One of the two parties is already on a call."""
 
 
+class CallKeyReused(Exception):
+    """A ``client_call_id`` came back with a request for a different call."""
+
+
 class CallNotAllowed(Exception):
     """The ``CALL_AUTHORIZER`` refused this pair for this thread."""
 
@@ -73,6 +82,10 @@ class InvalidCallState(Exception):
         super().__init__(f"call is {state}")
 
 
+class CallNotAccepted(InvalidCallState):
+    """The callee asked to join a call they have not accepted yet."""
+
+
 # ── Reads ──────────────────────────────────────────────────────────────────
 
 
@@ -90,7 +103,7 @@ def get_call(call_id, user) -> Call | None:
     call = Call.objects.filter(pk=call_id).first()
     if call is None or not call.involves(user.pk):
         return None
-    return _expire_if_overdue(call)
+    return _settle_on_read(call)
 
 
 def active_call_for(user) -> Call | None:
@@ -108,7 +121,7 @@ def active_call_for(user) -> Call | None:
     )
     if call is None:
         return None
-    call = _expire_if_overdue(call)
+    call = _settle_on_read(call)
     return call if call.is_live else None
 
 
@@ -123,8 +136,15 @@ def create_call(
     thread_key: str = "",
     media: str = CallMedia.VIDEO,
     client_session_id: str | None = None,
+    client_call_id: str | None = None,
 ) -> tuple[Call, str, str]:
     """Ring somebody. Returns ``(call, token, url)`` for the CALLER.
+
+    ``client_call_id`` makes the ring idempotent: a client that lost the
+    response and repeats the request with the same key gets the call the first
+    request placed, and nobody is rung again (:func:`_replay_create`). The key
+    is spent only by a call that rang: a first attempt that died halfway is
+    completed by the repeat, and one the provider refused is placed anew.
 
     The callee's token is not minted here and does not travel on the ring —
     it is handed over by :func:`accept_call`, to an authenticated request by
@@ -141,6 +161,14 @@ def create_call(
     nothing behind it.
     """
     from ..conf import video_settings
+
+    client_call_id = (client_call_id or "").strip() or None
+    twin = _create_twin(caller, client_call_id)
+    if twin is not None:
+        return _replay_create(
+            twin, caller, client_session_id, request,
+            callee_id=callee_id, thread_key=thread_key, media=media,
+        )
 
     callee = _resolve_callee(caller, callee_id)
     thread_key = str(thread_key or "")
@@ -162,6 +190,7 @@ def create_call(
     # opposite of its job.
     call_id = uuid.uuid4()
     try:
+        _clear_the_way(caller, callee)
         with transaction.atomic():
             _refuse_if_busy(caller.pk, callee.pk)
             call = Call.objects.create(
@@ -173,21 +202,144 @@ def create_call(
                 scope_key=scope_key,
                 media=media or CallMedia.VIDEO,
                 state=CallState.RINGING,
+                client_call_id=client_call_id,
             )
-    except IntegrityError as exc:
-        # The partial-unique backstop fired: a concurrent create by the same
-        # party in the same role won the race. Same answer as the gate.
+    except (CallBusy, IntegrityError) as exc:
+        # A concurrent request with the same key placed the call first; or the
+        # partial-unique backstop fired on a concurrent create by the same
+        # party in the same role, which is the gate's own answer.
+        twin = _create_twin(caller, client_call_id)
+        if twin is not None:
+            return _replay_create(
+                twin, caller, client_session_id, request,
+                callee_id=callee.pk, thread_key=thread_key, media=media,
+            )
+        if isinstance(exc, CallBusy):
+            raise
         raise CallBusy(str(exc)) from exc
 
-    try:
-        _provision_room(call)
-        token = _mint(call, caller, client_session_id)
-    except (VideoProviderError, ImportError) as exc:
-        _fail(call, CallEndReason.PROVIDER_ERROR)
-        raise CallProviderUnavailable(str(exc)) from exc
+    return _connect_caller(call, caller, client_session_id, request)
 
-    _ring(call)
-    return call, token, _client_url(request)
+
+def _connect_caller(
+    call: Call, caller, client_session_id: str | None, request
+) -> tuple[Call, str, str]:
+    """Everything between the row and the caller's answer.
+
+    Settle glare, provision the room, mint the caller's grant, ring. All of it
+    can run again: until ``rung_at`` is set a repeat of the request takes the
+    call through the same steps, so an attempt that died at any of them is
+    finished by the next one. A provider failure closes a call nobody was rung
+    for and releases its key.
+
+    A call that is already over comes back with an empty token and url.
+    """
+    unrung = call.state == CallState.RINGING and call.rung_at is None
+    token = url = ""
+    if call.is_live and (not unrung or _stands_against_glare(call)):
+        try:
+            if unrung:
+                _provision_room(call)
+            token, url = _grant(call, caller, client_session_id, request)
+        except (VideoProviderError, ImportError, CallProviderUnavailable) as exc:
+            if unrung:
+                _fail(call, CallEndReason.PROVIDER_ERROR)
+            raise CallProviderUnavailable(str(exc)) from exc
+
+    # The provider round trips above are slow enough for the call to have been
+    # closed meanwhile, by a party or by a concurrent repeat of this request.
+    _reread(call)
+    if call.state == CallState.RINGING and call.rung_at is None:
+        _ring(call)
+    if call.state == CallState.FAILED:
+        raise CallProviderUnavailable("a concurrent attempt with this key failed")
+    if call.end_reason == CallEndReason.GLARE:
+        raise CallBusy("a call placed at the same time stands instead")
+    if not call.is_live:
+        return call, "", ""
+    return call, token, url
+
+
+def _reread(call: Call) -> None:
+    call.refresh_from_db(
+        fields=["state", "end_reason", "answered_at", "ended_at", "rung_at"]
+    )
+
+
+def _create_twin(caller, client_call_id: str | None) -> Call | None:
+    """The call an earlier request with this key placed, or None."""
+    if not client_call_id:
+        return None
+    return Call.objects.filter(caller=caller, client_call_id=client_call_id).first()
+
+
+def _replay_create(
+    call: Call, caller, client_session_id: str | None, request,
+    *, callee_id, thread_key: str, media: str,
+) -> tuple[Call, str, str]:
+    """Answer a repeated create with the outcome of the first one.
+
+    A live call comes with a fresh token, and is rung if the first attempt
+    never got that far. A finished one comes with an empty token and url,
+    because there is no room left to enter. A key that comes back asking for
+    somebody else, another thread or other media is refused: answering it with
+    the first call would connect the caller to a person they did not name.
+    """
+    if (
+        not _is_callee(call, callee_id)
+        or call.thread_key != str(thread_key or "")
+        or call.media != (media or CallMedia.VIDEO)
+    ):
+        raise CallKeyReused(f"this client_call_id belongs to call {call.pk}")
+    return _connect_caller(_settle_on_read(call), caller, client_session_id, request)
+
+
+def _is_callee(call: Call, callee_id) -> bool:
+    """Compared as keys, so another spelling of the same UUID still matches."""
+    from django.core.exceptions import ValidationError
+
+    key = Call._meta.get_field("callee").target_field
+    try:
+        return key.to_python(callee_id) == call.callee_id
+    except ValidationError:
+        return False
+
+
+def _clear_the_way(caller, callee) -> None:
+    """Bring both parties' live calls up to date before the busy gate reads them.
+
+    A call whose deadline has passed keeps nobody busy, whether or not a
+    sweeper is running. And placing a call is a decision not to wait for an old
+    one to come back: the caller's own call is ended early if its reconnect
+    window is open and the room is still short of a party. Nothing is given up
+    for a call that cannot be placed, so with anything else in the way it stays.
+    """
+    from .sweeper import settle_departure
+
+    live = [call for call in _settle_live_calls(caller.pk, callee.pk) if call.is_live]
+    waiting = [
+        call for call in live
+        if call.state == CallState.ACCEPTED
+        and call.peer_left_at is not None
+        and call.involves(caller.pk)
+    ]
+    if len(waiting) < len(live):
+        return
+    for call in waiting:
+        _safe(settle_departure, call, waited=True)
+
+
+def _settle_live_calls(*user_ids, exclude=None) -> list:
+    """These people's live calls, each with its passed deadlines applied.
+
+    Reads a roster from the provider where a reconnect window has run out, so
+    call it outside a transaction.
+    """
+    pairs = [str(uid) for uid in user_ids]
+    live = Call.objects.filter(
+        Q(caller_id__in=pairs) | Q(callee_id__in=pairs), state__in=LIVE_STATES
+    ).exclude(pk=exclude)
+    return [_settle_on_read(call) for call in live]
 
 
 def _resolve_callee(caller, callee_id):
@@ -230,16 +382,76 @@ def _refuse_if_busy(*user_ids) -> None:
 
     The two partial unique constraints on the model are a backstop, not this:
     they cannot express the cross-role case (A is the callee of one call and
-    the caller of another violates neither), and this query can. The residual
-    race — A rings B in the same instant B rings A — leaves two ringing calls,
-    and :func:`accept_call` re-runs this check so at most one is ever
-    answered.
+    the caller of another violates neither), and this query can. Two creates
+    that run at the same instant both pass it, because neither row is visible
+    to the other yet; :func:`_stands_against_glare` decides between them once
+    they are.
     """
     pairs = [str(uid) for uid in user_ids]
     if Call.objects.filter(
         Q(caller_id__in=pairs) | Q(callee_id__in=pairs), state__in=LIVE_STATES
     ).exists():
         raise CallBusy(f"one of {pairs} is already on a call")
+
+
+# ── Glare: calls that rang at the same time ────────────────────────────────
+
+
+def _lock_live_calls(call: Call):
+    """Every live call either party of *call* is in, itself included, locked.
+
+    Locks are taken in primary-key order by everybody who takes more than one,
+    so two requests resolving the same set queue up instead of deadlocking.
+    """
+    pair = [str(call.caller_id), str(call.callee_id)]
+    return (
+        Call.objects.select_for_update()
+        .filter(Q(caller_id__in=pair) | Q(callee_id__in=pair), state__in=LIVE_STATES)
+        .order_by("pk")
+    )
+
+
+def _precedence(call: Call) -> tuple:
+    """The glare rule as a sort key; the smallest one stands.
+
+    An answered call beats a ringing one, then the earlier ring, then the
+    lower id. Every process computes the same winner from the stored rows.
+    """
+    return (call.state != CallState.ACCEPTED, call.started_at, str(call.pk))
+
+
+def _stands_against_glare(call: Call) -> bool:
+    """Decide between this new call and any placed at the same instant.
+
+    Runs after the insert has committed, so of two simultaneous creates at
+    least the later one to commit sees both rows. The losing call is closed
+    with ``glare`` and both its parties get ``call.ended``; its placer is
+    answered busy, exactly as if the other call had been there first. Returns
+    whether *call* is the one that stands.
+
+    Inside a host's outer transaction (``ATOMIC_REQUESTS``) the rows are not
+    visible to each other here; :func:`accept_call` applies the same rule.
+    """
+    _settle_live_calls(call.caller_id, call.callee_id, exclude=call.pk)
+    with transaction.atomic():
+        live = list(_lock_live_calls(call))
+        own = next((row for row in live if row.pk == call.pk), None)
+        if own is None:
+            losers, stands = [], False
+        elif min(live, key=_precedence) is own:
+            losers, stands = [row for row in live if row is not own], True
+        else:
+            losers, stands = [own], False
+        losers = [row for row in losers if _yield_to_glare(row)]
+    for row in losers:
+        _announce_ended(row)
+    return stands
+
+
+def _yield_to_glare(call: Call) -> bool:
+    return _terminate(
+        call, CallState.ENDED, CallEndReason.GLARE, from_states=(CallState.RINGING,)
+    )
 
 
 def _provision_room(call: Call) -> None:
@@ -315,6 +527,16 @@ def _mint(call: Call, user, client_session_id: str | None) -> str:
         )
 
 
+def _grant(
+    call: Call, user, client_session_id: str | None, request
+) -> tuple[str, str]:
+    """This party's ``(token, url)``, or :class:`CallProviderUnavailable`."""
+    try:
+        return _mint(call, user, client_session_id), _client_url(request)
+    except (VideoProviderError, ImportError) as exc:
+        raise CallProviderUnavailable(str(exc)) from exc
+
+
 def mint_token_for(
     call: Call, user, client_session_id: str | None = None, request=None
 ) -> tuple[str, str]:
@@ -325,8 +547,18 @@ def mint_token_for(
     automatically. Without this, the token's TTL is a hard ceiling on coming
     back from a tunnel, and the failure looks like a network fault rather
     than an expiry.
+
+    The callee of a ringing call is refused with :class:`CallNotAccepted`:
+    a token opens the media room, and accepting is what entitles them to it.
+    The caller holds one from the start of the ring and may renew it. For the
+    callee of an accepted call this is also the way back in when the response
+    to ``accept`` was lost.
     """
-    return _mint(call, user, client_session_id), _client_url(request)
+    if not call.is_live:
+        raise InvalidCallState(call.state)
+    if call.state == CallState.RINGING and str(call.callee_id) == str(user.pk):
+        raise CallNotAccepted(call.state)
+    return _grant(call, user, client_session_id, request)
 
 
 def _client_url(request=None) -> str:
@@ -366,98 +598,231 @@ def _client_url(request=None) -> str:
 def accept_call(
     call: Call, user, client_session_id: str | None = None, request=None
 ) -> tuple[Call, str, str]:
-    """The callee picks up. Returns ``(call, token, url)`` for the CALLEE."""
+    """The callee picks up. Returns ``(call, token, url)`` for the CALLEE.
+
+    A retry-safe accept needs a ``client_session_id``: repeated with the same
+    one it returns the same call with a fresh token and tells nobody again.
+    Any other accept of an answered call is refused, including one that names
+    no session, because it may be a second device. A client without a session
+    that lost the response reads the call and asks :func:`mint_token_for`.
+
+    The grant is minted before the call is answered. If the provider fails the
+    call is still ringing, nobody has been told anything, and accepting again
+    works.
+    """
     if str(call.callee_id) != str(user.pk):
         raise CallNotAllowed("only the callee may accept a call")
     call = _expire_if_overdue(call)
-    if call.state != CallState.RINGING:
-        raise InvalidCallState(call.state)
+    if call.state == CallState.RINGING:
+        token, url = _grant(call, user, client_session_id, request)
+        if _answer(call, _session_key(client_session_id)):
+            _announce_accepted(call, client_session_id or None)
+            return call, token, url
+        call.refresh_from_db()
+    if (
+        call.state == CallState.ACCEPTED
+        and client_session_id
+        and call.answered_session == _session_key(client_session_id)
+    ):
+        return call, *_grant(call, user, client_session_id, request)
+    raise InvalidCallState(call.state)
 
+
+def _session_key(client_session_id: str | None) -> str | None:
+    """The form a session id is stored in: itself, or a digest when it is
+    longer than the column, so that two long ids never pass for one another."""
+    if not client_session_id or len(client_session_id) <= 255:
+        return client_session_id or None
+    return "sha256:" + hashlib.sha256(client_session_id.encode()).hexdigest()
+
+
+def _answer(call: Call, session: str | None) -> bool:
+    """``ringing`` → ``accepted``, if this call is the one that stands.
+
+    Being busy is decided here, under lock: another answered call of either
+    party refuses this one, and among simultaneous rings only the winner of
+    :func:`_precedence` can be answered. Answering the winner closes the
+    others; trying to answer a loser closes that one. Returns whether THIS
+    request moved the row.
+    """
+    _settle_live_calls(call.caller_id, call.callee_id, exclude=call.pk)
     now = timezone.now()
     with transaction.atomic():
-        # Re-run the gate. The create-time check loses one race by design —
-        # the cross-role one, where A rings B in the same instant somebody
-        # rings A — and the two partial unique constraints cannot see it
-        # either, because being the caller of one call and the callee of
-        # another violates neither. This is where it is decided: two rings
-        # may exist, at most one of them may be ANSWERED.
-        pair = [str(call.caller_id), str(call.callee_id)]
-        if (
-            Call.objects.filter(
-                Q(caller_id__in=pair) | Q(callee_id__in=pair),
-                state__in=LIVE_STATES,
-            )
-            .exclude(pk=call.pk)
-            .exists()
-        ):
+        live = list(_lock_live_calls(call))
+        own = next((row for row in live if row.pk == call.pk), None)
+        if own is None or own.state != CallState.RINGING:
+            return False
+        rivals = [row for row in live if row is not own]
+        if any(row.state == CallState.ACCEPTED for row in rivals):
             raise CallBusy("one of the parties is already on another call")
-        moved = Call.objects.filter(pk=call.pk, state=CallState.RINGING).update(
-            state=CallState.ACCEPTED, answered_at=now
-        )
-    if not moved:
-        call.refresh_from_db()
-        raise InvalidCallState(call.state)
-
+        stands = min(live, key=_precedence) is own
+        losers = [row for row in (rivals if stands else [own]) if _yield_to_glare(row)]
+        if stands:
+            Call.objects.filter(pk=call.pk).update(
+                state=CallState.ACCEPTED, answered_at=now, answered_session=session
+            )
+    for row in losers:
+        _announce_ended(row)
+    if not stands:
+        raise CallBusy("a call placed at the same time stands instead")
     call.state = CallState.ACCEPTED
     call.answered_at = now
-    token = _mint(call, user, client_session_id)
-    _safe(
-        notify_user,
-        call.caller_id,
-        SIGNAL_ACCEPTED,
-        {"call_id": str(call.id), "answered_at": now.isoformat()},
-    )
-    return call, token, _client_url(request)
+    call.answered_session = session
+    return True
 
 
-def decline_call(call: Call, user) -> Call:
-    """The callee refuses. Only from ``ringing``."""
+def decline_call(call: Call, user, client_session_id: str | None = None) -> Call:
+    """The callee refuses. Only from ``ringing``.
+
+    Declining a call that is already over returns it as it stands.
+    """
     if str(call.callee_id) != str(user.pk):
         raise CallNotAllowed("only the callee may decline a call")
     call = _expire_if_overdue(call)
     if not _terminate(call, CallState.DECLINED, CallEndReason.DECLINED, from_states=(CallState.RINGING,)):
-        raise InvalidCallState(call.state)
-    _safe(notify_user, call.caller_id, SIGNAL_DECLINED, {"call_id": str(call.id)})
+        if call.is_live:
+            raise InvalidCallState(call.state)
+        return call
+    payload = {"call_id": str(call.id)}
+    _safe(notify_user, call.caller_id, SIGNAL_DECLINED, payload)
+    _safe(
+        notify_user,
+        call.callee_id,
+        SIGNAL_DECLINED,
+        {**payload, "answered_by_session": client_session_id or None},
+    )
     _announce_ended(call)
     return call
 
 
 def hangup_call(call: Call, user) -> Call:
-    """Either party ends it, from either live state.
+    """Either party ends it, from either live state, at once.
 
     A caller hanging up while it still rings is an ``ended`` call with a zero
     duration, not a ``missed`` one: somebody was there and stopped waiting,
     which is a different fact from nobody answering, and the thread line says
-    so.
+    so. The callee is told either way: the end frame closes a ringing screen,
+    and the ``call.missed`` notification reaches the devices that have none.
+
+    Hanging up a call that is already over returns it as it stands.
     """
     if not call.involves(user.pk):
         raise CallNotAllowed("only a party of this call may hang up")
     call = _expire_if_overdue(call)
     if not _terminate(call, CallState.ENDED, CallEndReason.HANGUP, from_states=LIVE_STATES):
-        raise InvalidCallState(call.state)
+        return call
     _announce_ended(call)
+    if call.answered_at is None and str(call.caller_id) == str(user.pk):
+        _safe(_notify_missed, call)
     return call
 
 
+def reconnect_grace_seconds() -> int:
+    """``CALL_RECONNECT_GRACE_SECONDS``; 0 is a real answer, not a default."""
+    from ..conf import DEFAULTS, video_settings
+
+    value = video_settings.CALL_RECONNECT_GRACE_SECONDS
+    if value is None or value == "":
+        value = DEFAULTS["CALL_RECONNECT_GRACE_SECONDS"]
+    return max(0, int(value))
+
+
+def _precedes_the_answer(call: Call, at) -> bool:
+    """Is a report stamped *at* certainly about the time the call still rang?
+
+    Webhooks are delivered late and out of order. The media server stamps them
+    in whole seconds, rounded down, so a report from the second of the answer
+    itself may be from after it and is taken as such.
+    """
+    return bool(
+        at and call.answered_at and at + timedelta(seconds=1) <= call.answered_at
+    )
+
+
+def note_departure(room_name: str, *, at=None) -> Call | None:
+    """A party's connection dropped: end the call, or give it time to return.
+
+    Returns the answered call it concerned, or None. A ringing call is left
+    alone at any setting: only the caller can be in its room, and the ring has
+    a deadline of its own. The same goes for a departure from before the
+    answer that is only reported after it; ``at`` is the media server's own
+    time, and a report without one counts as happening now. With
+    ``CALL_RECONNECT_GRACE_SECONDS`` at 0 the departure ends the call here;
+    above 0 it opens the reconnect window and the sweeper decides, after
+    re-reading who is in the room.
+
+    The window only ever moves forward, so a redelivered or late event cannot
+    reopen an earlier one.
+    """
+    call = Call.objects.filter(room_name=room_name, state=CallState.ACCEPTED).first()
+    if call is None or _precedes_the_answer(call, at):
+        return None
+    if reconnect_grace_seconds() == 0:
+        return close_from_room(room_name, at=at, reason=CallEndReason.REMOTE_LEFT)
+    now = timezone.now()
+    at = min(at or now, now)
+    if call.answered_at:
+        at = max(at, call.answered_at)
+    Call.objects.filter(pk=call.pk, state=CallState.ACCEPTED).filter(
+        Q(peer_left_at__isnull=True) | Q(peer_left_at__lt=at)
+    ).update(peer_left_at=at, peer_left_reason=CallEndReason.REMOTE_LEFT)
+    return call
+
+
+def note_return(room_name: str) -> None:
+    """A connection joined: close the reconnect window if both parties are back.
+
+    Decided by who is in the room, not by the event, which may be the other
+    party's own reload.
+    """
+    call = Call.objects.filter(
+        room_name=room_name, state=CallState.ACCEPTED, peer_left_at__isnull=False
+    ).first()
+    if call is not None:
+        from .sweeper import clear_if_returned
+
+        clear_if_returned(call)
+
+
 def close_from_room(room_name: str, *, at=None, reason: str) -> Call | None:
-    """End the call this media room belongs to. The three witnesses' one door.
+    """End the call this media room belongs to. The witnesses' one door.
 
     Called by the ``participant_left`` and ``room_finished`` webhook handlers
-    and by the reconciler. Idempotent by construction: the conditional UPDATE
-    inside :func:`_terminate` means the second witness to arrive changes
-    nothing and reports so.
+    and by the sweeper's duration cap. Idempotent by construction: the
+    conditional UPDATE inside :func:`_terminate` means the second witness to
+    arrive changes nothing and reports so. A report from before the call was
+    answered changes nothing either.
 
     Looked up by ``room_name``, never by slicing the ``call-`` prefix off:
     the name is written by one function (:func:`~stapel_video.calls.models.room_name_for`)
     and a host that overrides it must not silently stop matching here.
     """
     call = Call.objects.filter(room_name=room_name, state__in=LIVE_STATES).first()
-    if call is None:
+    if call is None or _precedes_the_answer(call, at):
         return None
     if not _terminate(call, CallState.ENDED, reason, from_states=LIVE_STATES, at=at):
         return None
     _announce_ended(call)
+    if call.answered_at is None:
+        # Nobody answered and the callee did not refuse: they missed it.
+        _safe(_notify_missed, call)
     return call
+
+
+def _close_departed(call: Call, *, at, reason: str) -> bool:
+    """End an answered call on what was judged about its reconnect window.
+
+    The window is compared with the row's: a party who came back, or left
+    again, after *call* was read makes the judgement void and nothing moves.
+    Returns whether it ended the call.
+    """
+    if not _terminate(
+        call, CallState.ENDED, reason, from_states=(CallState.ACCEPTED,), at=at,
+        unchanged={"peer_left_at": call.peer_left_at},
+    ):
+        return False
+    _announce_ended(call)
+    return True
 
 
 def expire_call(call: Call) -> bool:
@@ -472,28 +837,44 @@ def expire_call(call: Call) -> bool:
 
 
 def _fail(call: Call, reason: str) -> None:
-    _terminate(call, CallState.FAILED, reason, from_states=LIVE_STATES)
+    """Close a call nobody was rung for, and release its key for a retry."""
+    _terminate(
+        call, CallState.FAILED, reason, from_states=LIVE_STATES,
+        unchanged={"rung_at": None}, also={"client_call_id": None},
+    )
 
 
-def _terminate(call: Call, state: str, reason: str, *, from_states, at=None) -> bool:
+def _terminate(
+    call: Call, state: str, reason: str, *,
+    from_states, at=None, unchanged: dict | None = None, also: dict | None = None,
+) -> bool:
     """The one write that ends a call. Returns whether THIS call moved it.
 
     Conditional on the state being left, so two witnesses racing resolve to
     whichever landed first and the loser is a no-op rather than a second,
-    different ``ended_at``. The in-memory instance is updated only when the
-    database row was, so a caller cannot report a transition that did not
-    happen.
+    different ``ended_at``. ``unchanged`` adds columns that must still hold the
+    value a decision was made on; ``also`` adds columns to the write. The
+    in-memory instance is updated only when the database row was, so a caller
+    cannot report a transition that did not happen.
+
+    ``ended_at`` is never earlier than ``answered_at``: the instance may
+    predate an accept, so the database does the comparison.
     """
-    at = at or timezone.now()
-    moved = Call.objects.filter(pk=call.pk, state__in=tuple(from_states)).update(
-        state=state, end_reason=reason, ended_at=at
+    at = Value(at or timezone.now(), output_field=DateTimeField())
+    moved = Call.objects.filter(
+        pk=call.pk, state__in=tuple(from_states), **(unchanged or {})
+    ).update(
+        state=state,
+        end_reason=reason,
+        ended_at=Greatest(at, Coalesce("answered_at", at)),
+        **(also or {}),
     )
     if not moved:
         call.refresh_from_db()
         return False
     call.state = state
     call.end_reason = reason
-    call.ended_at = at
+    call.refresh_from_db(fields=["answered_at", "ended_at", *(also or {})])
     return True
 
 
@@ -508,27 +889,83 @@ def _expire_if_overdue(call: Call) -> Call:
     """
     if call.state != CallState.RINGING or call.started_at is None:
         return call
-    from ..conf import video_settings
-
-    horizon = call.started_at + timedelta(
-        seconds=int(video_settings.CALL_RING_TIMEOUT_SECONDS or 45)
-    )
-    if timezone.now() < horizon:
+    if timezone.now() < ring_deadline(call):
         return call
     expire_call(call)
+    return call
+
+
+def _settle_on_read(call: Call) -> Call:
+    """Apply whatever deadline has passed, so a read never answers stale.
+
+    The ring timeout, and the reconnect window: a deployment without the
+    sweeper would otherwise keep a call whose party left open until its
+    maximum duration.
+    """
+    call = _expire_if_overdue(call)
+    if call.state == CallState.ACCEPTED and call.peer_left_at is not None:
+        from .sweeper import settle_departure
+
+        if _safe(settle_departure, call):
+            call.refresh_from_db()
     return call
 
 
 # ── Telling people ─────────────────────────────────────────────────────────
 
 
-def _ring(call: Call) -> None:
-    """Everything that happens the moment a call starts ringing."""
+def ring_deadline(call: Call):
+    """The instant the ring runs out: ``started_at`` + the ring timeout."""
     from ..conf import video_settings
 
-    expires_at = call.started_at + timedelta(
+    return call.started_at + timedelta(
         seconds=int(video_settings.CALL_RING_TIMEOUT_SECONDS or 45)
     )
+
+
+def _announce_accepted(call: Call, session: str | None) -> None:
+    """Tell the caller it was answered, and the callee's devices where.
+
+    The callee's inbox reaches every device that is ringing. They compare
+    ``answered_by_session`` with their own ``client_session_id``; it stays on
+    the callee's own stream, the caller's frame does not carry it.
+    """
+    payload = {"call_id": str(call.id), "answered_at": call.answered_at.isoformat()}
+    _safe(notify_user, call.caller_id, SIGNAL_ACCEPTED, payload)
+    _safe(
+        notify_user,
+        call.callee_id,
+        SIGNAL_ACCEPTED,
+        {**payload, "answered_by_session": session},
+    )
+
+
+def _ring(call: Call) -> None:
+    """Ring the callee, once per call, and record that it was done.
+
+    ``rung_at`` is written in the transaction that hands the push over, with
+    the row locked: a concurrent repeat of the request waits and then finds it
+    done, and an attempt that dies in between leaves it NULL for the next one.
+    A push the bus did not take leaves it NULL as well. A call that is no
+    longer ringing is not rung.
+    """
+    with transaction.atomic():
+        row = Call.objects.select_for_update().filter(
+            pk=call.pk, state=CallState.RINGING, rung_at__isnull=True
+        ).first()
+        if row is not None and _hand_over_ring(call):
+            Call.objects.filter(pk=call.pk).update(rung_at=timezone.now())
+    _reread(call)
+
+
+def _hand_over_ring(call: Call) -> bool:
+    """Send the frame and the push. Returns whether the push is on its way.
+
+    The frame is best effort by contract, ``GET /calls/active`` repairs it, so
+    only a push that was wanted and refused counts as not rung.
+    """
+    from ..conf import video_settings
+
     _safe(
         notify_user,
         call.callee_id,
@@ -539,13 +976,20 @@ def _ring(call: Call) -> None:
             "thread_key": call.thread_key,
             "media": call.media,
             "started_at": call.started_at.isoformat(),
-            "expires_at": expires_at.isoformat(),
+            "expires_at": ring_deadline(call).isoformat(),
         },
     )
-    if video_settings.CALL_NOTIFY_ON_RING:
-        from .notify import notify_incoming
+    if not video_settings.CALL_NOTIFY_ON_RING:
+        return True
+    from .notify import push_ring
 
-        _safe(notify_incoming, call)
+    return bool(_safe(_in_savepoint, push_ring, call))
+
+
+def _in_savepoint(fn, *args):
+    """A database error inside *fn* must not take the outer transaction along."""
+    with transaction.atomic():
+        return fn(*args)
 
 
 def _announce_ended(call: Call) -> None:
@@ -593,6 +1037,8 @@ def _safe(fn, *args, **kwargs):
 
 __all__ = [
     "CallBusy",
+    "CallKeyReused",
+    "CallNotAccepted",
     "CallNotAllowed",
     "CallProviderUnavailable",
     "InvalidCallState",
@@ -606,4 +1052,8 @@ __all__ = [
     "get_call",
     "hangup_call",
     "mint_token_for",
+    "note_departure",
+    "note_return",
+    "reconnect_grace_seconds",
+    "ring_deadline",
 ]

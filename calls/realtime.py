@@ -50,9 +50,13 @@ USER_SCOPE = "user"
 #: Somebody is calling you (payload: ``call_id``, ``caller_id``,
 #: ``thread_key``, ``media``, ``started_at``, ``expires_at``). To the callee.
 SIGNAL_INCOMING = "call.incoming"
-#: They picked up (``call_id``, ``answered_at``). To the caller.
+#: The callee picked up (``call_id``, ``answered_at``). To the caller, and to
+#: the callee's own inbox with ``answered_by_session`` added: the
+#: ``client_session_id`` that answered, or null. A callee's device whose own
+#: session is not that one stops ringing.
 SIGNAL_ACCEPTED = "call.accepted"
-#: They refused (``call_id``). To the caller.
+#: The callee refused (``call_id``). To the caller, and to the callee's own
+#: inbox with ``answered_by_session``, as above.
 SIGNAL_DECLINED = "call.declined"
 #: It is over, however it ended (``call_id``, ``state``, ``end_reason``,
 #: ``duration_seconds``). To BOTH parties — a ringing overlay has to close on

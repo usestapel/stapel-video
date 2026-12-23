@@ -109,6 +109,11 @@
       "name": "CALL_PRESENCE_FUNCTION",
       "kind": "comm_function",
       "summary": "The comm Function asked \"is this person watching right now\" before the incoming-call push — `realtime.is_live` (stapel-realtime 0.2.0) by default, so a browser already showing the ring overlay does not also buzz the phone in the same hand. A NAME because only the process holding the socket knows the answer. Unreachable, erroring or empty pushes unconditionally: an unheard call costs more than a redundant banner."
+    },
+    {
+      "name": "CALL_INCOMING_URL",
+      "kind": "setting",
+      "summary": "Where a tap on the incoming-call push leads: a format string over {call_id}, {caller_id}, {thread_key} and {media}, such as `/calls/{call_id}`, or a callable taking the call. Sent as the `push_url` variable, which stapel-notifications turns into the device's `data.url`. Empty by default, which sends no link and leaves the one declared on the notification type in force."
     }
   ],
   "axes": {
@@ -137,10 +142,20 @@
       "summary": "A hard stop on a call nobody hangs up — two phones face down on two tables (two hours by default). The media server's own idle timeout never fires for it, because the room is not empty; without this the call is metered for as long as both browsers stay open.",
       "behavior": "Seconds from the moment the call was answered. The sweeper ends a call past this with end_reason `max_duration`."
     },
+    "CALL_RECONNECT_GRACE_SECONDS": {
+      "business_label": "How long a dropped call waits for the person to come back",
+      "summary": "Seconds an answered 1:1 call survives one side's connection dropping. Zero by default: the call ends at once. Around 20 is recommended for mobile clients, enough for a page reload or a switch between networks. The price is that the other person looks at a frozen picture, and both look busy to anybody else calling, until the wait is over. Hanging up always ends the call at once.",
+      "behavior": "0: a departure reported by the media server ends the call with end_reason `remote_left`. Above 0 it opens a window; when that has passed and the room is still short of two, the sweeper (or a read of the call) ends the call with `ended_at` set to the departure. A departure while the call rings never ends it."
+    },
     "CALL_NOTIFY_ON_RING": {
       "business_label": "Whether an incoming call also sends a push notification",
       "summary": "On by default. The in-app socket only reaches a browser that is open, and the case a calling feature exists for is a phone in a pocket — so a ring also asks the notifications service for a push. Turn it off for a deployment that wants calls to be a foreground-only feature. A MISSED call is notified either way.",
-      "behavior": "true: a `call.incoming` notification is requested when the ring starts; false: only the realtime frame goes out. Not gated on the callee being offline — the fleet has no liveness oracle to gate on."
+      "behavior": "true: a `call.incoming` notification is requested when the ring starts, skipped for a callee with a live realtime session unless CALL_NOTIFY_WHEN_LIVE is on; false: only the realtime frame goes out."
+    },
+    "CALL_NOTIFY_WHEN_LIVE": {
+      "business_label": "Whether the phone rings while another device is open",
+      "summary": "Off by default: somebody with the app open anywhere gets the in-app ring and no push, so a forgotten desktop tab keeps their phone silent. Turn it on and every ring also asks for a push, at the price of a notification beside a call screen that is already ringing.",
+      "behavior": "false: CALL_PRESENCE_FUNCTION is asked and a live callee gets no `call.incoming` notification; true: the notification is requested on every ring and nobody is asked. No effect while CALL_NOTIFY_ON_RING is off."
     },
     "CALL_AUTHORIZER": {
       "business_label": "Who is allowed to call whom",
@@ -346,19 +361,19 @@
     },
     "accept_call": {
       "kind": "gate_function",
-      "intent": "The callee's yes, as one operation: re-checks that neither party got onto another call while it rang, moves ringing->accepted under a conditional update, mints the CALLEE's grant and tells the caller. The callee's token exists nowhere before this — it is deliberately absent from the ring frame — so a product that flips the state itself has admitted somebody with no credential."
+      "intent": "The callee's yes, as one operation: decides under lock that neither party is on another call and which of two simultaneous rings stands, moves ringing->accepted, mints the CALLEE's grant, and tells the caller and the callee's other devices. Repeatable only with the client_session_id that answered. The callee's token exists nowhere before this, so a product that flips the state itself has admitted somebody with no credential."
     },
     "decline_call": {
       "kind": "gate_function",
-      "intent": "The callee's no. Terminal, and it tells the caller and writes the thread line; a bare state write does neither, and the caller's screen keeps ringing."
+      "intent": "The callee's no. Terminal and repeatable; it tells the caller and the callee's other devices and writes the thread line. A bare state write does none of it, and the screens keep ringing."
     },
     "hangup_call": {
       "kind": "gate_function",
-      "intent": "Either party ends the call, from either live state. Records the duration once (answered_at -> ended_at), frames both screens and writes the thread line. A caller who hangs up mid-ring ends the call rather than missing it — somebody was there and stopped waiting, which is a different fact from nobody answering."
+      "intent": "Either party ends the call at once, from either live state; repeating it returns the row. Records the duration once (answered_at -> ended_at), frames both screens, writes the thread line, and when the caller gives up mid-ring asks for the callee's call.missed notification. A bare state write leaves the callee's phone ringing."
     },
     "close_from_room": {
       "kind": "gate_function",
-      "intent": "End whatever call lives in a media room, by room name — the one door the three independent witnesses of an ending share (the participant_left webhook, room_finished, and the reconciler). Idempotent by construction, so the second witness to arrive changes nothing rather than restating the duration."
+      "intent": "End whatever call lives in a media room, by room name — the one door the witnesses of an ending share (room_finished, a reconnect window that ran out, the reconciler). Idempotent by construction, so the second witness to arrive changes nothing rather than restating the duration."
     },
     "expire_call": {
       "kind": "gate_function",
@@ -387,6 +402,22 @@
     "notify_user": {
       "kind": "gate_function",
       "intent": "Signal one of the four call facts (call.incoming / accepted / declined / ended) to one person — the one call for reaching a ringing client, instead of taking the channel layer or the wire envelope into your own hands. Best-effort by contract: the Call row is the truth and GET /calls/active is how a client that missed a frame recovers."
+    },
+    "note_departure": {
+      "kind": "gate_function",
+      "intent": "A party's media connection dropped: end the answered call, or open its reconnect window when CALL_RECONNECT_GRACE_SECONDS is set. A ringing call is left alone. Call it from a custom participant_left handler instead of close_from_room, which would end a ring."
+    },
+    "note_return": {
+      "kind": "gate_function",
+      "intent": "A connection joined the media room: close the reconnect window if the roster has both parties again. Call it from a custom participant_joined handler."
+    },
+    "reconnect_grace_seconds": {
+      "kind": "factory",
+      "intent": "CALL_RECONNECT_GRACE_SECONDS as a number, where 0 is a real answer (end on the departure) and not a request for the default."
+    },
+    "ring_deadline": {
+      "kind": "factory",
+      "intent": "The instant a call stops ringing. The API field, the ring frame, the push and the expiry all read it here; computing started_at plus a timeout elsewhere is a second clock."
     }
   }
 }

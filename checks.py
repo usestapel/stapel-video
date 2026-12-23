@@ -469,6 +469,63 @@ def check_call_sweep_is_scheduled(app_configs, **kwargs):
 
 
 @checks.register(checks.Tags.compatibility)
+def check_reconnect_window_has_a_sweeper(app_configs, **kwargs):
+    """W009: a reconnect window that nothing closes on time.
+
+    With ``CALL_RECONNECT_GRACE_SECONDS`` above 0 a departure no longer ends a
+    call; the sweep does, once the window has passed. Without it the call
+    waits for somebody to read it, and until then the remaining party looks at
+    a frozen peer. A cadence longer than the window is the same defect in a
+    milder form.
+
+    Sees what W006 sees: a host with no ``CELERY_BEAT_SCHEDULE`` runs the
+    management command from its own cron, and has to know it needs to.
+    """
+    from datetime import timedelta
+
+    from django.conf import settings
+
+    from .calls.services import reconnect_grace_seconds
+    from .tasks import CALL_SWEEP_TASK_NAME
+
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None)
+    window = reconnect_grace_seconds()
+    if not schedule or not window:
+        return []
+    every = [
+        entry.get("schedule") for entry in schedule.values()
+        if isinstance(entry, dict) and entry.get("task") == CALL_SWEEP_TASK_NAME
+    ]
+    if not every:
+        found = f"CELERY_BEAT_SCHEDULE has no entry for {CALL_SWEEP_TASK_NAME}"
+    else:
+        # A crontab has no single interval to compare; it is taken on trust.
+        seconds = [
+            each.total_seconds() if isinstance(each, timedelta) else each
+            for each in every
+        ]
+        if not all(isinstance(each, (int, float)) and each > window for each in seconds):
+            return []
+        found = f"{CALL_SWEEP_TASK_NAME} runs every {min(seconds):g} s"
+    return [
+        checks.Warning(
+            f"CALL_RECONNECT_GRACE_SECONDS is {window}, but {found}: a call "
+            "whose party left and did not come back stays open past its "
+            "window, with the other party looking at a frozen peer and both "
+            "reading as busy.",
+            hint=(
+                "Schedule the call sweep more often than the window "
+                "(get_video_beat_schedule() in stapel_video.tasks, "
+                "CALL_SWEEP_INTERVAL_SECONDS), or set "
+                "CALL_RECONNECT_GRACE_SECONDS to 0 to end calls on the "
+                "departure itself."
+            ),
+            id="stapel_video.W009",
+        )
+    ]
+
+
+@checks.register(checks.Tags.compatibility)
 def check_call_client_url_is_reachable_by_a_browser(app_configs, **kwargs):
     """W007: the address the browser is handed is the one only we can reach.
 

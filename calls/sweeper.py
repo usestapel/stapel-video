@@ -1,6 +1,6 @@
 """The reconciler — what happens to a call nobody reports on.
 
-Three failures, one loop, and each of them is silent without it:
+Four failures, one loop, and each of them is silent without it:
 
 * **A ring nobody answers.** Somebody has to decide the 45 seconds are up.
   Reading a ringing call already transitions it (``services._expire_if_overdue``),
@@ -12,6 +12,11 @@ Three failures, one loop, and each of them is silent without it:
   ``participant_left`` with no ``room_finished`` behind it leaves a call
   ``accepted`` forever: metered, blocking both parties from calling anybody
   else, and showing an in-call panel that will not close.
+* **A party who left and did not come back.** With a
+  ``CALL_RECONNECT_GRACE_SECONDS`` above 0 a ``participant_left`` opens the
+  call's reconnect window instead of ending it, because a page reload sends
+  the same event. This loop closes the window: both parties there again clears
+  it, still short once it has passed ends the call as of the departure.
 * **A call nobody hangs up.** Two phones face down on two tables. The media
   server's own empty timeout never fires, because the room is not empty.
 
@@ -29,7 +34,12 @@ from django.utils import timezone
 
 from ..providers import VideoProviderError, get_video_provider
 from .models import Call, CallEndReason, CallState
-from .services import close_from_room, expire_call
+from .services import (
+    _close_departed,
+    close_from_room,
+    expire_call,
+    reconnect_grace_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,14 +108,11 @@ def sweep_calls(*, now=None) -> dict:
     return result
 
 
-def _reconcile(calls: list, now) -> tuple[int, int]:
+def _reconcile(calls: list, now, *, grace: int | None = None) -> tuple[int, int]:
     """Close accepted calls the media server says are not happening.
 
-    "Not happening" is the room being gone (``None`` — LiveKit's lazy rooms
-    make "no such room" and "nobody in there" one fact) or holding fewer than
-    two live connections. Fewer than two, not zero: a 1:1 call with one person
-    left in it is over, and waiting for the last one to disconnect would meter
-    somebody sitting alone in a room.
+    Returns ``(closed, rosters read)``. See :func:`_judge` for the rule;
+    ``grace`` replaces ``CALL_RECONNECT_GRACE_SECONDS`` in it.
 
     A provider that cannot be polled is reported ONCE per pass, not per call:
     the sweeper's job is repair, and a log line per open call per interval is
@@ -113,35 +120,160 @@ def _reconcile(calls: list, now) -> tuple[int, int]:
     """
     if not calls:
         return 0, 0
+    if grace is None:
+        grace = reconnect_grace_seconds()
     provider = get_video_provider()
     reconciled = 0
     checked = 0
+    pollable = True
     for call in calls:
-        try:
-            live = provider.list_participants(call.room_name)
-        except NotImplementedError:
-            logger.warning(
-                "%s cannot list participants, so accepted calls can only be "
-                "closed by a webhook or a hangup on this deployment",
-                type(provider).__name__,
-            )
-            return reconciled, checked
-        except VideoProviderError:
-            # One unreachable room must not strand the rest of the pass: the
-            # next interval asks again, and the cost of waiting is one more
-            # sweep of over-count rather than a dropped repair loop.
-            logger.warning(
-                "video call sweep: could not read the roster of %s", call.room_name,
-                exc_info=True,
-            )
+        # The pass may be minutes long: judge the row as it is now, and read it
+        # before the roster so that a departure is never newer than the roster.
+        call = Call.objects.filter(pk=call.pk, state=CallState.ACCEPTED).first()
+        if call is None:
             continue
-        checked += 1
-        if live is None or len(live) < 2:
-            if close_from_room(
-                call.room_name, at=now, reason=CallEndReason.RECONCILED
-            ):
-                reconciled += 1
+        if pollable:
+            try:
+                live = _people(provider, call)
+            except NotImplementedError:
+                logger.warning(
+                    "%s cannot list participants, so an accepted call can only "
+                    "be closed by a webhook or a hangup on this deployment",
+                    type(provider).__name__,
+                )
+                pollable = False
+            except VideoProviderError:
+                # One unreachable room must not strand the rest of the pass:
+                # the next interval asks again, and the cost of waiting is one
+                # more sweep of over-count rather than a dropped repair loop.
+                logger.warning(
+                    "video call sweep: could not read the roster of %s",
+                    call.room_name,
+                    exc_info=True,
+                )
+                continue
+            else:
+                checked += 1
+        if not pollable:
+            if call.peer_left_at is None:
+                continue
+            live = _parties_by_presence(call)
+        if _judge(call, live, now, grace):
+            reconciled += 1
     return reconciled, checked
 
 
-__all__ = ["sweep_calls"]
+def _people(provider, call: Call) -> int | None:
+    """Different people in the call's room; None when there is no room.
+
+    People, not connections: somebody connected from two devices is still on
+    their own.
+    """
+    live = provider.list_participants(call.room_name)
+    if live is None:
+        return None
+    return len({p.get("user_id") or p.get("identity") for p in live})
+
+
+def _parties_by_presence(call: Call) -> int:
+    """People in the room by the presence meter's open spans (read only).
+
+    The stand-in for a roster on a provider that has none: a departure closes
+    a span and a return opens a new one.
+    """
+    from ..models import ParticipantSpan
+
+    return (
+        ParticipantSpan.objects.filter(
+            room_key=call.room_name, left_at__isnull=True
+        )
+        .values("user_id")
+        .distinct()
+        .count()
+    )
+
+
+def _judge(call: Call, live: int | None, now, grace: int) -> bool:
+    """One roster against one call. Returns whether it ended the call.
+
+    * Two people: the call is happening; an open window is cleared.
+    * Fewer than two, with a window open: over once the grace has passed.
+      Fewer than two, not zero: a 1:1 call with one person left in it is over,
+      and waiting for the last one to disconnect would meter somebody sitting
+      alone in a room.
+    * No room at all and nobody reported leaving: over now. The media server
+      keeps an empty room for its own timeout, so that wait has happened.
+    * One party missing and nobody reported it: over now without a grace; with
+      one, the window opens here.
+
+    Every write is conditional on the window *call* was read with, so an event
+    that landed since then voids the judgement and the next pass makes a new one.
+    """
+    if live is not None and live >= 2:
+        _clear_window(call)
+        return False
+    if call.peer_left_at is None:
+        if live is None or grace == 0:
+            return _close_departed(call, at=now, reason=CallEndReason.RECONCILED)
+        Call.objects.filter(pk=call.pk, peer_left_at__isnull=True).update(
+            peer_left_at=now, peer_left_reason=CallEndReason.RECONCILED
+        )
+        return False
+    if call.peer_left_at > now - timedelta(seconds=grace):
+        return False
+    return _close_departed(
+        call,
+        at=call.peer_left_at,
+        reason=call.peer_left_reason or CallEndReason.RECONCILED,
+    )
+
+
+def _clear_window(call: Call) -> None:
+    if call.peer_left_at is not None:
+        Call.objects.filter(pk=call.pk, peer_left_at=call.peer_left_at).update(
+            peer_left_at=None, peer_left_reason=None
+        )
+
+
+def clear_if_returned(call: Call) -> None:
+    """Close the reconnect window of a call both parties are in again.
+
+    Only ever clears. A roster that is still short, or cannot be read, leaves
+    the window to run its course.
+    """
+    try:
+        live = _people(get_video_provider(), call)
+    except NotImplementedError:
+        live = _parties_by_presence(call)
+    except VideoProviderError:
+        return
+    if live is not None and live >= 2:
+        _clear_window(call)
+
+
+def settle_departure(call: Call, *, now=None, waited: bool = False) -> bool:
+    """Close one call whose reconnect window is over. Returns whether it did.
+
+    The same decision the sweep makes, for a reader that got there first. Asks
+    the provider only once the window (and the connect grace) has passed, so
+    an ordinary read costs no round trip. ``waited`` takes the window as
+    passed, for a party who is no longer waiting; the roster still decides.
+    """
+    from ..conf import video_settings
+
+    now = now or timezone.now()
+    if call.state != CallState.ACCEPTED or call.peer_left_at is None:
+        return False
+    if waited:
+        closed, _checked = _reconcile([call], now, grace=0)
+        return bool(closed)
+    connect = timedelta(seconds=int(video_settings.CALL_CONNECT_GRACE_SECONDS or 30))
+    if call.answered_at and call.answered_at > now - connect:
+        return False
+    if call.peer_left_at > now - timedelta(seconds=reconnect_grace_seconds()):
+        return False
+    closed, _checked = _reconcile([call], now)
+    return bool(closed)
+
+
+__all__ = ["clear_if_returned", "settle_departure", "sweep_calls"]

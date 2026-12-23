@@ -42,14 +42,19 @@ creation time when the client does not specify them:
 - ``DEFAULT_ACCESS_LEVEL`` — public | scope_trusted | restricted.
 - ``DEFAULT_ADMIT_REQUIRED`` — whether a fresh room starts with the lobby on.
 
-Three more belong to 1:1 calls, and each is visible to the two people on the
+Five more belong to 1:1 calls, and each is visible to the two people on the
 call rather than to an operator:
 
 - ``CALL_RING_TIMEOUT_SECONDS`` — how long a phone rings.
 - ``CALL_MAX_DURATION_SECONDS`` — the longest a call may run.
 - ``CALL_NOTIFY_ON_RING`` — whether a ring reaches somebody out of the app.
   Since 0.11.1 the push is suppressed for a callee who is already watching,
-  asked through ``CALL_PRESENCE_FUNCTION``.
+  asked through ``CALL_PRESENCE_FUNCTION``, unless ``CALL_NOTIFY_WHEN_LIVE``
+  is on.
+- ``CALL_NOTIFY_WHEN_LIVE`` — whether the ring push also goes to a callee who
+  has a live session on some other device.
+- ``CALL_RECONNECT_GRACE_SECONDS`` — how long a dropped connection may take to
+  come back before the call ends.
 
 The LiveKit credential keys (``LIVEKIT_*``) are tuning knobs, not axes — they
 configure the default provider and are ignored when it is swapped out.
@@ -122,6 +127,16 @@ DEFAULTS = {
     # call that is starting perfectly normally. Too low and calls hang up by
     # themselves; too high and a genuinely dead call is metered for that long.
     "CALL_CONNECT_GRACE_SECONDS": 30,
+    # How long an answered call survives one party's connection dropping.
+    # AXIS. 0 ends the call on `participant_left` itself. Above 0 the
+    # departure opens a window; the call ends when it has passed and the room
+    # is still short of two, with `ended_at` set to the departure. 20 suits
+    # mobile clients: longer than a page reload or a network handover, shorter
+    # than CALL_CONNECT_GRACE_SECONDS and CALL_ROOM_EMPTY_TIMEOUT_SECONDS. Its
+    # price is that the other party looks at a frozen peer, and both read as
+    # busy, for up to the window plus one CALL_SWEEP_INTERVAL_SECONDS. An
+    # explicit hangup never waits.
+    "CALL_RECONNECT_GRACE_SECONDS": 0,
     # Dotted path to `(request, *, caller, callee_id, thread_key) -> bool` —
     # WHO MAY RING WHOM. The default requires both parties to be participants
     # of the thread the call hangs off, read through
@@ -144,6 +159,18 @@ DEFAULTS = {
     # push is suppressed for a callee the fleet says is already watching —
     # see CALL_PRESENCE_FUNCTION and calls/notify.py.
     "CALL_NOTIFY_ON_RING": True,
+    # Whether the ring push also goes to a callee with a live realtime
+    # session. AXIS. False skips it (CALL_PRESENCE_FUNCTION is asked): one
+    # open browser then keeps every phone of that person silent. True pushes
+    # on every ring and does not ask.
+    "CALL_NOTIFY_WHEN_LIVE": False,
+    # Where the ring push leads, sent as the `push_url` and `url` variables.
+    # A format string over {call_id}, {caller_id}, {thread_key} and {media}
+    # (values are percent-encoded), or, from settings only, a callable
+    # `(call) -> str`; e.g. "/calls/{call_id}". Empty by default, which sends
+    # no link: `push_url` outranks the `link` a host declares on its
+    # notification type, so only a host that names its call screen sends one.
+    "CALL_INCOMING_URL": "",
     # Comm Function that answers "is this person watching right now", asked
     # before the ring push so a browser that is already showing the overlay
     # does not also buzz the phone in the same hand. A NAME, not an import:
