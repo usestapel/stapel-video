@@ -770,7 +770,7 @@
           "client_session_id": {
             "type": "string",
             "nullable": true,
-            "description": "A stable per-browser id, exactly as on"
+            "description": "Unique per tab and device, never shared by two tabs"
           },
           "client_call_id": {
             "type": "string",
@@ -862,7 +862,7 @@
           "client_session_id": {
             "type": "string",
             "nullable": true,
-            "description": "See ``CallCreateRequest``. Accept may be repeated"
+            "description": "Unique per tab and device, never shared by two tabs"
           }
         }
       },

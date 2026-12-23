@@ -112,9 +112,11 @@ class CallCreateRequest:
             a phone number, and membership of a conversation is what makes it
             one.
         media: audio / video. Defaults to video.
-        client_session_id: A stable per-browser id, exactly as on
-            ``JoinRequest``: it makes the connection identity deterministic so
-            a reload evicts its own pre-reload ghost instead of leaving one.
+        client_session_id: Unique per tab and device, never shared by two tabs.
+            Keep it across a reload of the same tab: it makes the connection
+            identity deterministic, so the reload evicts its own pre-reload
+            ghost. Two tabs sending one id can both accept, and the second
+            evicts the first from the media room.
         client_call_id: The client's own idempotency key for this call, unique
             per caller, at most 64 characters. Repeating a request with the
             same key answers the call the first one placed instead of ringing
@@ -134,9 +136,10 @@ class CallSessionRequest:
     """Accept or decline a call, or re-mint its token.
 
     Attributes:
-        client_session_id: See ``CallCreateRequest``. Accept may be repeated
-            safely only with one. Accept and decline
-            echo it to the callee's own devices as ``answered_by_session``.
+        client_session_id: Unique per tab and device, never shared by two tabs.
+            See ``CallCreateRequest``. Accept may be repeated safely only with
+            one. Accept and decline echo it to the callee's own devices as
+            ``answered_by_session``.
     """
 
     client_session_id: Optional[str] = None

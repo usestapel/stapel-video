@@ -216,6 +216,7 @@ nobody chose.
 | `ringing` | `missed` | the ring deadline | `ring_timeout` |
 | `ringing` | `ended` | a simultaneous call that stands | `glare` |
 | `ringing` | `failed` | the provider refusing the room or grant | `provider_error` |
+| `accepted` | `failed` | the same, on a `POST /calls` attempt that began while the call rang and had not set `rung_at`: the callee answered meanwhile. Both get `call.ended`, that request 503 | `provider_error` |
 | `ringing`, `accepted` | `ended` | either party, `hangup` | `hangup` |
 | `ringing`, `accepted` | `ended` | the media server closing the room | `room_finished` |
 | `accepted` | `ended` | a departure (one that outlasts the reconnect window, if set) | `remote_left` |
@@ -226,8 +227,9 @@ nobody chose.
 `accept` on: `POST /calls/{id}/token` answers a ringing callee 409
 `error.409.video_call_not_accepted`, because a token opens the media room.
 
-**Repeats are answered, not refused.** No repeat sends a second frame, push or
-thread line.
+**Repeats are answered, not refused.** A repeat of a finished step sends no
+second frame, push or thread line; the one exception is a ring that was not
+recorded as sent (below).
 
 | Request | Repeated |
 |---|---|
@@ -240,14 +242,25 @@ without one may be two devices, and only one may join. A client that sends none
 and loses the response recovers by reading the call (`GET /calls/active`) and
 posting to `/calls/{id}/token`, which serves the callee of an accepted call.
 
+**The session id is unique per tab and per device.** Keep it across a reload of
+the same tab, and never share it between the tabs of one browser (not in
+`localStorage` or a cookie). Two tabs with one id can both accept, since the
+second looks like a repeat of the first, and the second then evicts the first
+from the media room, whose connection identity is built from the id.
+
 **A key is spent by a call that rang.** The ring is the frame, then the question
 to presence, then the push, then `rung_at`; no lock is held meanwhile. Until
-`rung_at` is written a repeat runs the steps again, so an attempt that died at any
-of them is rung by the repeat. Doubles are harmless: a second frame names the same
-call, and both pushes carry the call id as `dedup_key`, which stapel-notifications
-0.29.0 and later delivers once. That version is a requirement on whatever
-consumes the bus, not a dependency of this package; `stapel_video.W010` warns
-where an older one is installed alongside. One case is left: for a callee whose push was
+`rung_at` is written a repeat runs the ring steps again, so an attempt that died
+at any of them is rung by the repeat. That can send the ring twice: both frames
+carry the same call id and both pushes carry it as `dedup_key`, so the double
+collapses at the receiver. Once `rung_at` is written a repeat sends no ring
+frame and no push. A repeat rings only while the call still rings and its
+deadline has not passed.
+
+The push is deduplicated by the consumer of `notification.requested` on the bus,
+which must be stapel-notifications 0.29.0 or later. That is not a dependency of
+this package; `stapel_video.W010` warns where an older one is installed
+alongside. One case is left: for a callee whose push was
 suppressed the frame is the whole ring, and a frame is best effort. If the channel
 layer loses it, or a host with `ATOMIC_REQUESTS` dies between its commit and the
 send, no repeat rings again and `GET /calls/active` is what shows the call.
@@ -300,11 +313,14 @@ ring has its own deadline. A `participant_left` or `room_finished` stamped befor
 the answer and delivered after it is ignored too. The media server's stamps are
 whole seconds, so one from the second of the answer counts as after it.
 
-**Keep the media server's clock in sync with this service's (NTP).** If it runs
-behind by a second or more, a real departure in that much time after the answer
-looks like one from the ring and is ignored. The sweep then ends the call, at most
-`CALL_CONNECT_GRACE_SECONDS` plus one `CALL_SWEEP_INTERVAL_SECONDS` after the
-answer (plus the reconnect window, if set), and that time counts as duration.
+**The media server's clock must be kept in sync with this service's (NTP).** If
+it runs N behind, every departure (and `room_finished`) in about the first N
+after the answer looks like one from the ring and is ignored. The sweep then
+ends the call at its first pass after the departure, though not before
+`CALL_CONNECT_GRACE_SECONDS` from the answer (plus the reconnect window, if
+set), and the time until then counts as duration. With no sweeper nothing closes
+it until a party hangs up or a later event stamped after the answer arrives.
+This affects availability (both read as busy) and metering, not access.
 
 **Frames** on `video:user:<user_id>`:
 

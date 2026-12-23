@@ -20,11 +20,22 @@ optional body on `decline`; `errors.json` gains
   replaces; `\d video_call` marks it `INVALID`, and so does
   `SELECT indisvalid FROM pg_index WHERE indexrelid = 'video_call_uniq_client_id'::regclass`
   (`f`).
-- **stapel-notifications 0.29.0 or later**, wherever it runs, if clients send
+- **The consumer of `notification.requested` on the bus must be
+  stapel-notifications 0.29.0 or later**, wherever it runs, if clients send
   `client_call_id`: an older one ignores the `dedup_key` of the ring push, and a
   retried call can notify a phone twice. This package only publishes to the bus
   and cannot require it; `stapel_video.W010` warns where an older one is
   installed in the same environment.
+- **`CALL_RECONNECT_GRACE_SECONDS` above 0 requires the call sweep to be
+  scheduled**, more often than the window. `stapel_video.W009` checks
+  `CELERY_BEAT_SCHEDULE` where there is one.
+- **The released web client (`@stapel/video-react` 0.4.1).** A host that sets
+  `clientSessionId` on the client runtime gets a retry-safe accept; give each
+  tab its own id. A host that leaves it unset keeps the 0.14.2 behaviour: a
+  repeated accept is 409.
+- **Python callers.** `accept_call` and `mint_token_for` raise
+  `CallProviderUnavailable` where the provider's exception used to escape, and
+  `mint_token_for` now raises `CallNotAccepted` / `InvalidCallState`.
 
 ### Behaviour changes
 
@@ -108,6 +119,13 @@ All of these apply at default settings.
   is not withdrawn when the call ends.
 - `call_id` and `expires_at` are sent as notification variables but do not reach
   the device payload until stapel-notifications forwards them.
+- Hanging up does not delete the media room or revoke tokens: a token stays
+  valid for its room name until it expires (`CALL_TOKEN_TTL_SECONDS`).
+- `stapel_video.W010` also fires on a host that uses only rooms, when an older
+  stapel-notifications than 0.29.0 is installed alongside. Silence it with
+  `SILENCED_SYSTEM_CHECKS = ["stapel_video.W010"]`.
+- On a database without partial indexes the database does not enforce the
+  uniqueness of `client_call_id`.
 
 ## [0.14.2] — 2026-12-02
 
