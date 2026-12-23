@@ -18,6 +18,10 @@ ERR_404_PARTICIPANT_NOT_FOUND = "error.404.video_participant_not_found"
 #: guessed workspace id exists, which is the fact the key is protecting.
 ERR_404_SCOPE_NOT_FOUND = "error.404.video_scope_not_found"
 
+#: The joiner's participant row went away while they joined: their account was
+#: merged into another or erased. Nothing was granted; the remedy is to join again.
+ERR_409_JOIN_INTERRUPTED = "error.409.video_join_interrupted"
+
 # ── 1:1 calls ──────────────────────────────────────────────────────────────
 #: A call id names two people and the conversation they are having, so "no
 #: such call" and "not your call" are ONE answer. A distinct 403 would confirm
@@ -52,6 +56,7 @@ STAPEL_VIDEO_ERRORS = {
     ERR_404_ROOM_NOT_FOUND: "Room not found",
     ERR_404_PARTICIPANT_NOT_FOUND: "Waiting participant not found",
     ERR_404_SCOPE_NOT_FOUND: "Scope not found",
+    ERR_409_JOIN_INTERRUPTED: "Your place in this room changed meanwhile. Join again",
     ERR_404_CALL_NOT_FOUND: "Call not found",
     ERR_400_INVALID_CALLEE: "callee_id must name another user",
     ERR_403_CALL_NOT_ALLOWED: "You may not call this person",
@@ -63,7 +68,9 @@ STAPEL_VIDEO_ERRORS = {
     ERR_503_CALL_PROVIDER: "The video backend is unavailable right now",
 }
 
-register_service_errors(STAPEL_VIDEO_ERRORS)
+register_service_errors(
+    STAPEL_VIDEO_ERRORS, remediation={ERR_409_JOIN_INTERRUPTED: "retry"}
+)
 
 __all__ = [
     "STAPEL_VIDEO_ERRORS",
@@ -84,5 +91,6 @@ __all__ = [
     "ERR_409_CALL_NOT_ACCEPTED",
     "ERR_409_CALL_OTHER_SESSION",
     "ERR_409_CALL_STATE",
+    "ERR_409_JOIN_INTERRUPTED",
     "ERR_503_CALL_PROVIDER",
 ]

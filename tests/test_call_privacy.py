@@ -358,6 +358,27 @@ def test_calls_wait_for_the_survivor_too(user, other_user):
     assert (call.state, call.caller_id) == (CallState.ACCEPTED, user.pk)
 
 
+def test_one_row_is_left_with_the_survivors_own_admission(user, other_user, third):
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    guests = RoomParticipant.objects.create(
+        room=room, user=user, status=ParticipantStatus.WAITING
+    )
+    own = RoomParticipant.objects.create(
+        room=room, user=third, status=ParticipantStatus.LEFT, role="host",
+        left_at=dj_timezone.now(),
+    )
+    # Earlier than the guest's, whose row is the one that stays.
+    RoomParticipant.objects.filter(pk=own.pk).update(
+        joined_at=own.joined_at - timedelta(days=1)
+    )
+    own.refresh_from_db()
+    _merge(user, third)
+    row = RoomParticipant.objects.get(room=room)
+    assert (row.pk, row.user_id) == (guests.pk, third.pk)
+    for name in ("status", "role", "joined_at", "left_at"):
+        assert getattr(row, name) == getattr(own, name)
+
+
 @pytest.mark.parametrize("own", ["admitted", "left", "waiting", "denied"])
 def test_a_denial_outlives_the_merge(user, other_user, third, own):
     room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
@@ -433,35 +454,116 @@ def test_a_removal_during_the_merge_stands(user, other_user, third, hosted_by_gu
     assert row.role == ("host" if hosted_by_guest else "guest")
 
 
-@pytest.mark.postgres
-@pytest.mark.django_db(transaction=True)
-def test_a_removal_during_the_merge_stands_under_real_concurrency(user, other_user, third):
-    from threading import Thread
+def _in_another_connection(work):
+    """Start *work* in a thread with a connection of its own, and come back once it
+    waits for a row lock or is done. Returns the thread; ``outcome`` holds what the
+    work returned or raised, ``waited`` whether it had to wait."""
+    from threading import Event, Thread
+    from time import monotonic, sleep
 
-    from django.db import connections
+    from django.db import connection, connections
 
-    from stapel_video import services
+    begun = Event()
 
-    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
-    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.ADMITTED)
-
-    def _remove():
+    def _run():
         try:
-            services.remove_participant(room, user.pk)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                thread.backend = cursor.fetchone()[0]
+            begun.set()
+            thread.outcome = work()
+        except Exception as exc:
+            thread.outcome = exc
         finally:
             connections.close_all()
 
-    removal = Thread(target=_remove)
+    thread = Thread(target=_run)
+    thread.waited = False
+    thread.start()
+    assert begun.wait(10)
+    until = monotonic() + 10
+    while thread.is_alive() and not thread.waited and monotonic() < until:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND pid = %s",
+                [thread.backend],
+            )
+            thread.waited = bool(cursor.fetchone()[0])
+        sleep(0.01)
+    return thread
+
+
+def _may_connect(person):
+    from stapel_video.admission import admitted_by_rows
+    from stapel_video.providers.base import MediaGrant
+
+    return admitted_by_rows(
+        MediaGrant("abc-defg-hij", f"{person.pk}_tab", str(person.pk))
+    )
+
+
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("removed, survivors_own", [
+    ("guest", None), ("guest", "admitted"), ("guest", "left"), ("guest", "waiting"),
+    ("survivor", "admitted"),
+])
+def test_a_removal_during_the_merge_ends_with_the_person_out(
+    user, other_user, third, removed, survivors_own
+):
+    """Two connections. The guest's row moves to the surviving account, or both have
+    one and a single row is left."""
+    from stapel_video import services
+
+    FakeProvider.removals = []
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.ADMITTED)
+    if survivors_own:
+        RoomParticipant.objects.create(room=room, user=third, status=survivors_own)
+    target = user if removed == "guest" else third
+    started = []
 
     def _begin():
-        removal.start()
-        removal.join(1)
+        started.append(_in_another_connection(
+            lambda: services.remove_participant(room, target.pk)
+        ))
 
     with _removed_during_the_merge(_begin):
         _merge(user, third)
+    (removal,) = started
     removal.join(10)
     row = RoomParticipant.objects.get(room=room)
     assert (row.user_id, row.status) == (third.pk, ParticipantStatus.DENIED)
+    # What the caller is told is the row that keeps the person out.
+    told = removal.outcome
+    assert (told.pk, told.user_id, told.status) == (row.pk, third.pk, "denied")
+    assert not _may_connect(user) and not _may_connect(third)
+    assert {who for _, who in FakeProvider.removals} == {str(target.pk), str(third.pk)}
+    # The merge holds the rows it has read until it commits.
+    assert removal.waited
+
+
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
+def test_a_removal_that_loses_the_row_and_the_account_says_so(user, other_user):
+    """The account goes, with its row, while the removal waits for that row."""
+    from django.db import transaction
+
+    from stapel_video import services
+
+    FakeProvider.removals = []
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.ADMITTED)
+    gone = user.pk
+    with transaction.atomic():
+        user.delete()
+        removal = _in_another_connection(
+            lambda: services.remove_participant(room, gone)
+        )
+    removal.join(10)
+    assert removal.waited
+    assert isinstance(removal.outcome, services.RemovalNotStored)
+    assert FakeProvider.removals == [("abc-defg-hij", str(gone))]
 
 
 def test_two_spellings_of_one_id_are_no_merge(user, other_user):

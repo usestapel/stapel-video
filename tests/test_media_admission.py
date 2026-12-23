@@ -48,6 +48,7 @@ def _configure(settings, **extra):
 
 
 def _ask(client, uri=None, authorization=None, **extra):
+    extra.setdefault("HTTP_X_ORIGINAL_METHOD", "GET")
     headers = dict(extra)
     if uri is not None:
         headers["HTTP_X_ORIGINAL_URI"] = uri
@@ -349,6 +350,26 @@ def test_a_token_that_is_not_a_valid_join_is_refused(client, room, user, changes
     assert _present(client, _sign(**{**base, **changes})) == REFUSE
 
 
+def test_refused_tokens_are_logged_once_in_ten_minutes(client, room, user, caplog, monkeypatch):
+    """Anybody can send one, so the log must not follow their pace."""
+    from stapel_video import admission
+
+    caplog.set_level("INFO", logger="stapel_video")
+    now = [1000.0]
+    monkeypatch.setattr(admission.time, "monotonic", lambda: now[0])
+
+    def _lines():
+        return len([r for r in caplog.records if "refused a media token" in r.getMessage()])
+
+    for n in range(5):
+        assert _present(client, f"not-a-token-{n}") == REFUSE
+        assert _present(client, _sign(sub=f"{user.pk}_tab", iss=f"key-{n}")) == REFUSE
+    assert _lines() == 1
+    now[0] += 601
+    assert _present(client, "not-a-token") == REFUSE
+    assert _lines() == 2
+
+
 def test_an_unsigned_token_is_refused(client, room, user):
     _seat(room, user)
     claims = jwt.decode(_token(room, user), options={"verify_signature": False})
@@ -628,13 +649,52 @@ def test_another_algorithm_is_refused(client, token, algorithm):
     assert _present(client, again[algorithm]) == REFUSE
 
 
-def test_the_documented_proxy_passes_only_get():
+@pytest.mark.parametrize("method, verdict", [
+    (None, UNKNOWN), ("", UNKNOWN), ("GET", ALLOW), ("HEAD", REFUSE),
+    ("POST", REFUSE), ("PUT", REFUSE),
+])
+def test_the_proxy_has_to_name_the_method(client, token, caplog, method, verdict):
+    """A subrequest is a GET whatever the client sent, so nothing else tells."""
+    named = {} if method is None else {"HTTP_X_ORIGINAL_METHOD": method}
+    for _ in range(2):
+        resp = client.get(URL, HTTP_X_ORIGINAL_URI=f"/rtc?access_token={token}", **named)
+        assert (resp.status_code, resp.content) == (verdict, b"")
+    said = [r.getMessage() for r in caplog.records if r.name.startswith("stapel_video")]
+    assert len(said) == (1 if verdict == UNKNOWN else 0)
+    assert all("X-Original-Method" in line and token not in line for line in said)
+
+
+# The recipe as text. No nginx runs here: these say what the fragment contains, not
+# what a proxy does with it.
+
+
+def _documented(location):
     from pathlib import Path
 
     text = (Path(__file__).parent.parent / "MODULE.md").read_text()
-    signalling = text.split("location /rtc {")[1].split("\n}")[0]
+    lines = text.split(f"\n{location} {{\n")[1].split("\n}")[0].splitlines()
+    return [line.partition(" #")[0].strip() for line in lines]
+
+
+def test_the_documented_proxy_answers_head_and_checks_get():
+    signalling = _documented("location /rtc")
+    # HEAD, with or without a token: 200 from the proxy, by the only rule that
+    # answers anything itself.
+    assert [line for line in signalling if "return" in line or line.startswith("if")] == [
+        "if ($request_method = HEAD) { return 200; }"
+    ]
+    # GET goes to the check, and any other method is refused before it.
+    assert "auth_request /_media_admission;" in signalling
     assert "limit_except GET { deny all; }" in signalling
-    assert "X-Original-Method $request_method" in text
+    assert "access_log off;" in signalling
+    check = _documented("location = /_media_admission")
+    assert "proxy_set_header X-Original-Method $request_method;" in check
+    assert "proxy_set_header X-Original-URI $request_uri;" in check
+    assert not any("return" in line for line in check)
+
+
+def test_a_get_without_a_token_that_reaches_the_check_is_refused(client):
+    assert _ask(client, "/rtc") == REFUSE
 
 
 # ── Rows of the version before ─────────────────────────────────────────────

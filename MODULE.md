@@ -419,8 +419,10 @@ are what the copy of the two pushes can use.
 **`caller_name` can be empty**, and the copy has to read well then ("Incoming call"
 rather than a sentence that starts with the name). What people are called, here, in the lobby's `user_name` and on
 the media token, is `get_full_name()` of the host's user model, which is the seam for
-another source of names. Where it gives nothing, an e-mail address or the bare user id,
-the name is `""`. `caller_id` stays in the variables for the client; it is not text.
+another source of names. Where it gives nothing, or something with an e-mail address, a
+phone number or a UUID in it, or the bare user id, the name is `""`. The `display_name` of
+`profile.changed` goes through the same rule (`services.presentable_name`) before it is
+pushed into a live room. `caller_id` stays in the variables for the client; it is not text.
 
 **Known gap:** a push already delivered cannot be withdrawn, because
 stapel-notifications has no cancel, and its push channel forwards a fixed set
@@ -582,6 +584,7 @@ nginx, with `http_auth_request_module`:
 
 ```nginx
 location /rtc {
+    if ($request_method = HEAD) { return 200; }   # the client's "am I online" probe
     limit_except GET { deny all; }        # a token in a form body is not checked
     auth_request /_media_admission;
     proxy_pass http://127.0.0.1:7880;
@@ -618,17 +621,37 @@ location = /_media_admission {
   are nginx `large_client_header_buffers` (8k a line), gunicorn
   `--limit-request-field_size` (8190) and uWSGI `buffer-size` (4096 for all headers,
   usually too small). A header over the limit is refused by the server in front of
-  Django, so the client sees a 500 and this package logs nothing.
+  Django, so the client sees a 500 and this package logs nothing. Measured: a real join
+  URL had 3329 characters; nginx with its default buffers took 8150 and refused 8300
+  (414). It refuses a request with two `Authorization` headers itself (400).
+- **Methods.** On any but GET and HEAD the media server also reads a token from the form
+  body, which the subrequest does not carry.
 
-- **Only GET may pass.** On any other method the media server also reads a token from
-  the form body, which the subrequest does not carry. `limit_except` refuses those, and
-  the endpoint refuses them with a 403 when `X-Original-Method` names one.
+  | Method | Answer |
+  |---|---|
+  | GET | checked, then passed on |
+  | HEAD | 200 from the proxy, not checked and not passed on |
+  | any other | 403 |
+
+  The browser client sends `HEAD /rtc` when the network comes back, and does not
+  reconnect its signalling after anything but a 2xx. Answering it is safe: nothing
+  reaches the media server, and the answer says nothing about the token. The two lines
+  do not collide: nginx counts HEAD as GET in `limit_except`, and answers it before.
+- **`X-Original-Method` is mandatory.** `auth_request` always asks with GET, so without
+  the header the endpoint cannot tell a POST from a GET. It answers 503 then and logs
+  why, and nobody gets in. With it, any method but GET is a 403. `limit_except` is a
+  second layer and does not replace the header.
+- **Keep the join URL out of the logs.** It carries the token, and nginx's default access
+  log stores the whole request line. Turn it off for this location, as above, or use a
+  `log_format` with `$uri` and without `$request`, `$request_uri` and `$args`. The same
+  goes for a load balancer in front. nginx's error log also quotes the request line of
+  a request that failed, and cannot leave it out: restrict who reads it.
 - A rate limit on this path (`limit_req`) has to key on the real client address, not on
   that of a load balancer in front. Many people share one address behind a NAT, so allow
   a burst of the people expected there times the two requests of one connection attempt.
 
-This fragment was not verified against a real proxy; the commands below are how to
-do that.
+The check has been run behind nginx 1.31 with LiveKit 1.10.0. The commands below prove
+your own setup.
 
 **Prove that it is asked.** Through the public address, with a token that is none:
 
@@ -637,7 +660,8 @@ curl -s -o /dev/null -w '%{http_code}\n' 'https://example.com/rtc?access_token=x
 ```
 
 403 is this check's answer. 401 is the media server's own: the request went past the
-check. 500 means that the check gave no verdict or was not reached. A join that
+check. 500 means that the check gave no verdict or was not reached. With `-X POST` it is
+403 too, and with `-I` (HEAD) 200. A join that
 succeeds afterwards shows that valid tokens still pass.
 
 **Prove that webhooks arrive**, for `webhook` and `proxy` alike (both remove a
@@ -651,13 +675,13 @@ python manage.py video_webhook_status --wait 60   # join any room meanwhile
 and says so when one arrived and its signature was refused.
 
 **The endpoint.** `GET /video/api/v1/media/admission` is always mounted. The
-proxy sends `X-Original-URI` (the raw request target, with its query) and
-`X-Original-Authorization`, and gets an empty 204 (let in), 403 (refuse) or 503
+proxy sends `X-Original-URI` (the raw request target, with its query),
+`X-Original-Authorization` and `X-Original-Method`, and gets an empty 204 (let in), 403 (refuse) or 503
 (no verdict). A web client stops retrying on a 403, so everything that could not
 be found out is 503. A request that presents no token is refused without a query
 or a log line.
 
-**The proxy must send both headers.** The media server reads the token from
+**The proxy must send all three headers.** The third is `X-Original-Method` (above). The media server reads the token from
 `Authorization` before the one in the query, so a proxy that leaves
 `X-Original-Authorization` out would let one token be judged and another be used.
 The endpoint refuses two tokens that differ. It gives no verdict, and logs why,
@@ -726,13 +750,16 @@ Where user ids are free text that may contain `_`, such a token can fit two peop
 every known one must be let in, and an id that is only the beginning of a longer
 possible one gives no verdict. Such a client asks for a new token.
 
+**A deactivated account** (`is_active=False`) is not looked at: its token works until it
+expires or the person is removed from the room.
+
 **After `user.merged`** a token minted for the absorbed account still names it. A
 connection that is open stays, but reconnecting with that token is refused, and
 under `webhook` removed. The client asks for a new token after signing in (`/join`,
 or `/calls/{id}/token`).
 
 **Participants without a join token** (egress, ingress, agents, and people who dial
-in over SIP) are never judged, on either path. They are told apart by the token's signed kind and grant,
+in over SIP) are never judged, on either path. (Not verified against a real media server.) They are told apart by the token's signed kind and grant,
 not by their name; the `webhook` line also leaves alone a participant whose kind
 the provider does not report.
 
@@ -742,7 +769,17 @@ once that is committed. A connection that does not state its user is disconnecte
 too, unless user ids are free text and it could be somebody else's. The
 provider's own `remove_participant` only disconnects, and the check would let them
 back in. A provider failure is raised after the refusal was stored; call again to
-repeat the disconnect. There is no way back in the API. For a mistake, the admin
+repeat the disconnect.
+
+A removal that coincides with a merge of that account ends with the surviving account
+refused and both disconnected; the returned row names the surviving one. If the row goes
+away and no refusal could be stored (the account was deleted meanwhile, or merged where
+its user row goes with it), it raises `services.RemovalNotStored`: the person is
+disconnected and may return, so read the participants again and repeat it. An id that was
+absorbed before the call is not followed and refuses only itself: remove the id the
+participants list has now, not that of a connection opened before signing in.
+
+There is no way back in the API. For a mistake, the admin
 action "Take back a removal or denial" on `RoomParticipant`
 (`services.clear_denials`) turns the row into `left`: the token they hold works
 again, and the room's rules decide the next join.
@@ -1059,9 +1096,17 @@ of them onto the survivor in one transaction:
 | Model | Column | Rule |
 |---|---|---|
 | `Room` | `created_by` | plain rewrite; no constraint is scoped to the creator |
-| `RoomParticipant` | `user` | deduplicated against `video_participant_uniq` — where both accounts hold a row in one room the survivor's own admission stays and the guest's is dropped, except that a guest's `denied` makes the survivor's `denied`: signing in does not undo a removal. It does not disconnect them. The host of the room is never denied in it this way, also where the guest's row is the one that moves |
+| `RoomParticipant` | `user` | deduplicated against `video_participant_uniq` — where both accounts hold a row in one room the survivor's own admission stays and the guest's is dropped (the row that is left has the guest's `id` and the survivor's values), except that a guest's `denied` makes the survivor's `denied`: signing in does not undo a removal, under the condition below. It does not disconnect them. The host of the room is never denied in it this way, also where the guest's row is the one that moves |
 | `Call` | `caller`, `callee` | re-pointed. A call between the two accounts is deleted. If the survivor is in a live call, the guest's live call ends. A `client_call_id` both used stays with the survivor's call |
 | `ParticipantSpan` | `user_id` | re-keyed, see below |
+
+**The condition: the guest's user row still exists when the event is handled.** Where it
+is deleted in the same transaction that emits `user.merged`, the event arrives too late:
+the guest's rooms, their admissions and their `denied` rows are gone by cascade, and their
+side of their calls is empty. Then nothing is carried over but the meter, and somebody who
+was removed as a guest is not refused after signing in. That is so in a monolith where
+stapel-auth and this module share one `users` table and events go through the outbox, and
+not in a fleet where this service has a `users` table of its own.
 
 **Why the meter is re-keyed here, when erasure refuses to touch it.** The
 ledger rule is *scrub the person, keep the counters*, and a merge serves it

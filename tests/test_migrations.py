@@ -120,3 +120,61 @@ def test_an_interrupted_room_index_is_replaced(migrated_back):
     assert _valid(ROOM_REF) is True
     _migrate("0008_webhook_health")
     assert _valid(ROOM_REF) is None
+
+
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
+def test_the_nullable_parties_lock_only_the_calls_table(migrated_back):
+    """The locks the migration holds at its end, which are all it took."""
+    from django.contrib.auth import get_user_model
+    from django.db.migrations.executor import MigrationExecutor
+
+    from stapel_video.calls.models import Call
+
+    calls, users = Call._meta.db_table, get_user_model()._meta.db_table
+    held = {}
+
+    def _wrapper(execute, sql, params, many, context):
+        if sql.startswith('INSERT INTO "django_migrations"'):
+            with connection.connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT c.relname, l.mode FROM pg_locks l "
+                    "JOIN pg_class c ON c.oid = l.relation "
+                    "WHERE l.pid = pg_backend_pid() AND c.relkind = 'r' "
+                    "AND c.relnamespace = 'public'::regnamespace"
+                )
+                for table, mode in cursor.fetchall():
+                    held.setdefault(table, set()).add(mode)
+        return execute(sql, params, many, context)
+
+    def _run(target):
+        held.clear()
+        with connection.execute_wrapper(_wrapper):
+            _migrate(target)
+        return dict(held)
+
+    _migrate("0009_room_provider_ref_index")
+    foreign_keys = _party_columns()
+    assert foreign_keys == [("callee_id", True, True), ("caller_id", True, True)]
+    forwards = _run("0010_call_party_nullable")
+    print("pg_locks held by 0010:", forwards)
+    assert forwards.get(calls) == {"AccessExclusiveLock"}
+    assert users not in forwards
+    assert _party_columns() == [("callee_id", False, True), ("caller_id", False, True)]
+    executor = MigrationExecutor(connection)
+    assert executor.loader.applied_migrations.keys() >= {("video", "0010_call_party_nullable")}
+    _migrate("0009_room_provider_ref_index")
+    assert _party_columns() == foreign_keys
+
+
+def _party_columns():
+    """Per party column: its name, NOT NULL, whether it has a foreign key."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT a.attname, a.attnotnull, EXISTS (SELECT 1 FROM pg_constraint k "
+            "WHERE k.conrelid = a.attrelid AND k.contype = 'f' "
+            "AND k.convalidated AND a.attnum = ANY (k.conkey)) "
+            "FROM pg_attribute a WHERE a.attrelid = 'video_call'::regclass "
+            "AND a.attname IN ('caller_id', 'callee_id') ORDER BY 1"
+        )
+        return cursor.fetchall()

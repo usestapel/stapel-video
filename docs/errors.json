@@ -441,6 +441,14 @@
     "owner": "stapel_video"
   },
   {
+    "code": "error.409.video_join_interrupted",
+    "status": 409,
+    "params": [],
+    "remediation": "retry",
+    "en": "Your place in this room changed meanwhile. Join again",
+    "owner": "stapel_video"
+  },
+  {
     "code": "error.410.gone",
     "status": 410,
     "params": [],

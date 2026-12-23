@@ -138,6 +138,144 @@ def test_a_waiting_guest_is_told(room, seated, other_user, monkeypatch):
     assert frames == ["lobby.denied"]
 
 
+def _before_the_mark(meanwhile, once=True):
+    """Run *meanwhile* once the removal has read the row and before it writes it."""
+    from django.db import connection
+
+    done = []
+
+    def _wrapper(execute, sql, params, many, context):
+        if not (done and once) and sql.startswith('UPDATE "video_roomparticipant"'):
+            done.append(True)
+            meanwhile()
+        return execute(sql, params, many, context)
+
+    return connection.execute_wrapper(_wrapper)
+
+
+def test_a_row_that_went_away_is_written_again(
+    room, seated, other_user, django_capture_on_commit_callbacks
+):
+    with django_capture_on_commit_callbacks(execute=True):
+        with _before_the_mark(lambda: seated.delete()):
+            told = services.remove_participant(room, other_user.pk)
+    row = RoomParticipant.objects.get(room=room)
+    assert (told.pk, row.user_id, row.status) == (row.pk, other_user.pk, "denied")
+    assert FakeProvider.removals == [(ROOM, str(other_user.pk))]
+
+
+@pytest.mark.parametrize("media_server_down", [False, True])
+def test_a_removal_that_cannot_be_stored_is_no_success(
+    room, seated, other_user, monkeypatch, media_server_down
+):
+    """The connection is cut all the same, and at once: no commit is coming."""
+    asked = []
+
+    def _remove(self, ref, user_id):
+        asked.append((ref, user_id))
+        if media_server_down:
+            raise VideoProviderError("media server unreachable")
+
+    monkeypatch.setattr(FakeProvider, "remove_participant", _remove)
+    rows = RoomParticipant.objects.all()
+    with _before_the_mark(lambda: rows.delete(), once=False):
+        with pytest.raises(services.RemovalNotStored):
+            services.remove_participant(room, other_user.pk)
+    assert asked == [(ROOM, other_user.pk)]
+    # The remedy is to ask again.
+    assert services.remove_participant(room, other_user.pk).status == "denied"
+
+
+def test_both_identities_are_disconnected_even_if_one_fails(
+    room, seated, user, other_user, monkeypatch, django_capture_on_commit_callbacks
+):
+    asked = []
+
+    def _down(self, ref, user_id):
+        asked.append(str(user_id))
+        raise VideoProviderError("media server unreachable")
+
+    monkeypatch.setattr(FakeProvider, "remove_participant", _down)
+    moved = RoomParticipant.objects.filter(pk=seated.pk)
+    with pytest.raises(VideoProviderError):
+        with django_capture_on_commit_callbacks(execute=True):
+            with _before_the_mark(lambda: moved.update(user_id=user.pk)):
+                services.remove_participant(room, other_user.pk)
+    assert asked == [str(other_user.pk), str(user.pk)]
+    assert _status(seated) == ParticipantStatus.DENIED
+
+
+# ── A merge or an erasure while somebody joins ─────────────────────────────
+
+
+def _merged(user, into, own=None):
+    from types import SimpleNamespace
+
+    from stapel_video.actions import handle_user_merged
+
+    handle_user_merged(SimpleNamespace(event_id="evt", payload={
+        "from_user_id": str(user.pk), "into_user_id": str(into.pk),
+    }))
+
+
+@pytest.mark.parametrize("meanwhile", ["moved", "duplicate", "erased"])
+@pytest.mark.parametrize("before", ["left", "waiting"])
+def test_a_join_whose_row_went_away_can_be_repeated(
+    api_client, room, seated, other_user, django_user_model, monkeypatch, before, meanwhile
+):
+    from stapel_video.erasure import erase_subject
+
+    survivor = django_user_model.objects.create_user(username="carol", password="x")
+    if meanwhile == "duplicate":
+        RoomParticipant.objects.create(room=room, user=survivor, status=before)
+    RoomParticipant.objects.update(status=before)
+    Room.objects.update(admit_required=False)
+    with monkeypatch.context() as patch:
+        real = services._should_auto_admit
+
+        def _racing(*args):
+            if meanwhile == "erased":
+                erase_subject("account", other_user.pk)
+            else:
+                _merged(other_user, survivor)
+            return real(*args)
+
+        patch.setattr(services, "_should_auto_admit", _racing)
+        resp = _join(api_client, other_user)
+    assert resp.status_code == 409
+    assert resp.data["localizable_error"] == "error.409.video_join_interrupted"
+    # Nobody else was let in on the strength of this join.
+    rows = RoomParticipant.objects.filter(room=room)
+    assert list(rows.values_list("user_id", "status")) == (
+        [] if meanwhile == "erased" else [(survivor.pk, before)]
+    )
+    assert FakeProvider.mints == []
+    assert _join(api_client, other_user).data["token"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_first_join_of_an_account_that_goes_meanwhile(
+    api_client, room, other_user, monkeypatch
+):
+    def _racing(*args):
+        type(other_user).objects.filter(pk=other_user.pk).delete()
+        return True
+
+    monkeypatch.setattr(services, "_should_auto_admit", _racing)
+    assert _join(api_client, other_user).status_code == 409
+
+
+def test_the_host_does_not_admit_whoever_the_row_went_to(
+    room, seated, user, other_user, monkeypatch
+):
+    RoomParticipant.objects.update(status=ParticipantStatus.WAITING)
+    waiting = services._waiting(room, seated.pk)
+    RoomParticipant.objects.update(user=user)
+    monkeypatch.setattr(services, "_waiting", lambda *args: waiting)
+    assert services.admit_participant(room, seated.pk) is None
+    assert _status(seated) == ParticipantStatus.WAITING
+
+
 def _removed_meanwhile(monkeypatch, name):
     """The removal lands between the read of the row and the write."""
     real = getattr(services, name)
@@ -367,6 +505,7 @@ def test_a_removed_person_is_refused_with_the_token_they_hold(
         return client.get(
             "/video/api/v1/media/admission",
             HTTP_X_ORIGINAL_URI=f"/rtc?access_token={token}",
+            HTTP_X_ORIGINAL_METHOD="GET",
         ).status_code
 
     assert _present() == 204

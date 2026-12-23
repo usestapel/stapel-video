@@ -338,6 +338,21 @@ def test_an_old_call_is_left_alone(user, other_user):
     assert sweep_calls()["rooms_deleted"] == 0
 
 
+@pytest.mark.parametrize("hours, deleted", [(25.9, 1), (26.1, 0)])
+def test_the_sweep_looks_back_as_far_as_the_last_token_reaches(
+    user, other_user, settings, hours, deleted
+):
+    """The longest call, and the lifetime of a token minted in its last second."""
+    settings.STAPEL_VIDEO = {
+        **settings.STAPEL_VIDEO,
+        "CALL_MAX_DURATION_SECONDS": 25 * 3600, "CALL_TOKEN_TTL_SECONDS": 3600,
+    }
+    _finished(user, other_user, 1).update(
+        started_at=timezone.now() - timedelta(hours=hours)
+    )
+    assert sweep_calls()["rooms_deleted"] == deleted
+
+
 def test_a_provider_that_cannot_delete_is_not_asked_again(
     answered, user, committed, monkeypatch, caplog
 ):
@@ -489,6 +504,30 @@ def test_a_deletion_that_finishes_after_a_rejoin_does_not_hide_the_room(
     answered.refresh_from_db()
     assert answered.media_closed_at is not None
     assert len(FakeProvider.deletions) == 2
+
+
+def test_a_deletion_that_fails_after_a_rejoin_does_not_hide_the_room(
+    answered, user, monkeypatch, committed
+):
+    """Its failure is about the room before, so the reopened one waits out nothing."""
+    from threading import BoundedSemaphore
+
+    services.hangup_call(answered, user)
+    none_free = BoundedSemaphore(1)
+    none_free.acquire()
+
+    def _delete(self, room):
+        monkeypatch.setattr(media_room, "_slots", none_free)
+        with committed():
+            media_room.close_if_rejoined(
+                {"event": "participant_joined", "room": {"name": room}}
+            )
+        raise RuntimeError("media server unreachable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeProvider, "delete_room", _delete)
+        assert media_room.close_media_room(answered) is False
+    assert sweep_calls()["rooms_deleted"] == 1
 
 
 def test_somebody_on_a_phone_is_the_other_person(answered, user):

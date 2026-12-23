@@ -4,6 +4,51 @@
 
 ### Upgrade
 
+**The default closes nothing.** With `MEDIA_BOUNDARY` empty, a media token issued before
+a removal or the end of a call keeps full media access until it expires.
+`MEDIA_BOUNDARY=proxy` closes that; the last two steps lead there.
+
+**Rollout, in this order:**
+
+1. **Migrate**, before the new code serves requests; 0.15.0 keeps running meanwhile.
+   On PostgreSQL `0010` takes an `ACCESS EXCLUSIVE` lock on `video_call` for the
+   milliseconds of a catalogue change. The users table is not locked, no row is read
+   and nothing is rewritten. `0007` and `0011` lock `video_call` the same way. Such a
+   lock first waits for the transactions that are using the table, and every later
+   query on it queues behind that wait. So pick a quiet moment and set a limit, for
+   example `PGOPTIONS='-c lock_timeout=5s' python manage.py migrate video`: a
+   migration that hits it changes nothing and is run again. The limit also applies to
+   `0009`, which waits for open transactions without blocking anybody and is not
+   atomic, like `0006`; running it again replaces an index it left unfinished.
+   **There is no way back past `0010` once an account has been erased or deleted that
+   was in a call:** the reverse migration fails on the empty column.
+2. **Replace all web and worker processes.** Until the last one is gone, some still
+   mint tokens, end calls and erase accounts the old way.
+3. **Repeat the erasures that 0.15.0 workers processed during the rollout.** Their
+   receipt has no `calls` count, and their calls may still name the person.
+   Repeating one is safe.
+4. **Schedule the call sweep** (`video-call-sweep` / `video_sweep_calls`). Without it,
+   a media room whose deletion failed is never asked for again.
+5. **Configure the proxy and prove it** with the commands of MODULE.md § 4h: the media
+   server's signalling port is closed to the outside, and all three `X-Original-*`
+   headers are forwarded. **A host with its own rooms** sets `MEDIA_ADMISSION_RESOLVER`
+   first. The proxy also has to
+   - answer `HEAD` on the signalling path with 200 itself, or browsers do not reconnect
+     after a short loss of the network;
+   - forward `X-Original-Method`. **A proxy already wired to the endpoint without it gets
+     503, and nobody new gets in, until it does.** Refusing other methods with
+     `limit_except` is a second layer and no replacement;
+   - keep the join URL out of its access log.
+     **Logs written so far hold join tokens**, in the query string of `/rtc` requests
+     (`access_token=`). Each one opens its room until it expires: `JOIN_TOKEN_TTL_SECONDS`
+     for a room and `CALL_TOKEN_TTL_SECONDS` for a call after it was issued, 3600 seconds
+     each unless configured otherwise. It also shows the user id and name for as long as
+     the log exists. Delete or redact those lines, in backups and log collectors too;
+   - accept a request line of 4 KB and more, and pass it on in a header.
+6. **Only then set `MEDIA_BOUNDARY=proxy`.**
+
+**Also check:**
+
 - **Check your authorisation callables.** `CALL_AUTHORIZER`, `USAGE_AUTHORIZER`
   and the `is_member` / `resolve` methods of `SCOPE_PROVIDER` must be plain
   (non-async) functions. A yes must be a literal `True`: wrap a truthy result in
@@ -20,10 +65,7 @@
 - **A host with its own webhook view** calls `webhook_health.record_accepted()` for
   each webhook it accepted, or the silence alarm fires although they arrive. The same
   view calls `admission.enforce_on_join` and `calls.media_room.close_if_rejoined`.
-- **Before `MEDIA_BOUNDARY=proxy`:** close the media server's signalling port to the
-  outside, and forward both headers. MODULE.md § 4h has the nginx fragment and the
-  commands that prove each step. **A host with its own rooms** sets
-  `MEDIA_ADMISSION_RESOLVER` before `proxy` or `webhook`.
+- **A host with its own rooms** sets `MEDIA_ADMISSION_RESOLVER` before `webhook` too.
 - **Web clients** see `ROOM_DELETED` when a call ends, after `call.ended`. A client
   that treats every disconnect as a failure to reconnect from has to treat this one
   as the end. A client keeps its `client_session_id` across restarts.
@@ -32,8 +74,9 @@
   MODULE.md has the block. stapel-notifications 0.36.1 or later is recommended
   wherever it runs: it keeps two notification types of one event apart. 0.29.0
   remains the version below which `stapel_video.W010` warns. No dependency changed.
-- **Run the migrations** before the new code serves requests. `0009` is not atomic,
-  like `0006`.
+- **A client that joins rooms** can get 409 `error.409.video_join_interrupted` and
+  repeats the join.
+- **Python callers of `services.join_room`** handle `services.JoinInterrupted`.
 - **A client or a report that reads calls** has to accept `""` for `caller_id` or
   `callee_id`, and Python code `None`.
 - **An out-of-tree `VideoProvider`** keeps working. Without `read_token` the
@@ -96,9 +139,12 @@ All of these apply at default settings.
   Before: one that left ended the call, and each had a presence span; now: they end
   nothing, are not metered, and an open span of theirs is closed by the next presence
   sweep. Somebody who dials in over SIP is a person and counts as before.
-- **A name is never an e-mail address or a user id.** Before: `caller_name` in the
-  pushes, `user_name` in the lobby and the name on a media token fell back to them; now:
-  they are `""` for a user whose `get_full_name()` gives no name. Check that the texts of
+- **A name never contains an e-mail address, a phone number or an id.** Before:
+  `caller_name` in the pushes, `user_name` in the lobby and the name on a media token
+  fell back to them, and `profile.changed` pushed any `display_name` into a live room;
+  now: a name with something like `a@b`, seven or more digits in a row (phone
+  punctuation aside) or a UUID in it, or that is the user's id, is `""`, and so is that
+  of a user whose `get_full_name()` gives none. Check that the texts of
   `call.incoming` and `call.missed`, and the client's tiles, read well without one.
 - **A call that ended before it was answered is `video.call.missed` in the thread.**
   Before: `video.call.ended:0` when the caller gave up; now: the line agrees with the
@@ -113,19 +159,49 @@ All of these apply at default settings.
   not listed.
 - **`user.merged` moves the guest's calls** to the surviving account; they were
   deleted with the guest. A guest who was refused in a room leaves the survivor
-  refused there; before, the survivor's own row stood.
+  refused there; before, the survivor's own row stood. Both hold only where the guest's
+  user row still exists when the event is handled (see Known limits).
+- **Where both merged accounts have a row in one room**, the row that stays has the
+  guest's participant `id` and the survivor's values. It was the survivor's row.
+- **A join during a merge or an erasure answers 409**
+  `error.409.video_join_interrupted` when the person's row goes away under it, and
+  grants nothing. It was a 500, or could admit the account the row had gone to.
+- **Refused media tokens are logged once in ten minutes** per process, like every other
+  line of the admission endpoint.
 - **Media tokens state their user** in the metadata, as `stapel_user_id`. The
   connection identity is unchanged.
 
 ### Known limits
 
-- **Without a boundary an issued token keeps working.** With `MEDIA_BOUNDARY` empty
-  or `accepted_none` the media server accepts it again after a removal or the end of
-  a call, until it expires. Measured on LiveKit 1.10.0 and 1.13.6. With `webhook`
-  such a person is connected for a moment before they are removed.
+- **With `MEDIA_BOUNDARY` empty, the default, a token issued before a removal or the end
+  of a call keeps full media access until it expires; `proxy` closes that.** So it is
+  with `accepted_none`. Measured on LiveKit 1.10.0 and 1.13.6. With `webhook` such a
+  person gets in and is removed about 0.1 seconds after joining; with `proxy` they are
+  refused before.
+- How SIP, egress and agent participants are treated was not verified against a real
+  media server.
 - **Only `services.remove_participant` makes a removal stick.** The provider's
   `remove_participant` disconnects and stores nothing, so the check lets the person
   in again. A removal is per person, not per device.
+- **Signing in undoes a removal, and does not carry the guest's calls over, where the
+  guest's user row is deleted in the transaction that emits `user.merged`.** That is the case in a
+  monolith where stapel-auth and this module share one `users` table and events go
+  through the outbox: the deletion takes the guest's `denied` row and their side of the
+  calls with it before the event is handled, so nothing is left to carry over. It is not
+  the case in a fleet where this service has a `users` table of its own.
+- **A removal follows a merge that runs at the same moment, not one that is over.** It
+  then ends with the surviving account refused. But an id that was absorbed earlier,
+  for instance that of a connection opened before signing in, refuses only itself, and
+  the person can return under the surviving account. Remove the id that the
+  participants list has now.
+- **A removal can fail with `services.RemovalNotStored`** when the person's row goes
+  away meanwhile and no refusal could be stored: the account was deleted, or merged in
+  the topology above. They are disconnected and may return; read the participants again
+  and repeat it.
+- A deactivated account (`is_active=False`) with a valid media token is let in by the
+  admission check until the token expires. Remove them from the room.
+- A long number that is no phone number, or a name with a full date in it, is not shown
+  either.
 - Where user ids are free text, a connection whose token does not state its user
   (minted by 0.15.0 or by the host itself) and whose session id contains `_` is not
   disconnected by a removal, only logged. The boundary refuses it when it reconnects.
@@ -152,7 +228,7 @@ All of these apply at default settings.
 - `GET /video/api/v1/media/admission`: whether the holder of a media token may
   open a connection now, for a reverse proxy to ask before each one. 204, 403, or
   503 when there is no verdict. Any method but GET is refused, also of the original
-  request where the proxy forwards it as `X-Original-Method`.
+  request, which the proxy has to name in `X-Original-Method`: without it, 503.
 - `MEDIA_BOUNDARY` (empty): what refuses somebody who still holds a media token
   after a removal or the end of a call: `proxy`, `webhook` or `accepted_none`.
   `stapel_video.W011` while undeclared, `I001` for `accepted_none`, `E012` for an
@@ -162,6 +238,7 @@ All of these apply at default settings.
 - `services.remove_participant`: refuse a person for a room and disconnect them.
   `services.clear_denials` and an admin action on `RoomParticipant` take a mistake
   back.
+- `services.presentable_name(name, user_id)`: the rule for what may be shown as a name.
 - `WEBHOOK_SILENCE_MINUTES` (10), the `video_webhooks` health check and
   `manage.py video_webhook_status [--wait SECONDS]`: whether the media server's
   webhooks arrive and are accepted. Rejected ones are counted.
@@ -173,8 +250,8 @@ All of these apply at default settings.
   `0007` adds two nullable columns to `video_call`, `0008` creates the one-row
   table `video_webhookhealth`, `0009` indexes `video_room.provider_room_ref`
   (`CONCURRENTLY` on PostgreSQL, not atomic; see 0006 below), `0010` lets the two
-  parties of a call be NULL, `0011` adds a nullable column to `video_call`. All are reversible, `0010` only while no call has lost a
-  party.
+  parties of a call be NULL, `0011` adds a nullable column to `video_call`. All are
+  reversible, `0010` only while no call has lost a party. Upgrade says what they lock.
 - `VideoProvider.read_token`, and `kind` and `stated_user_id` on the participants
   of `parse_webhook` and `list_participants`.
 - `stapel_video.E013`: an authorisation callable is an async function, a class, a

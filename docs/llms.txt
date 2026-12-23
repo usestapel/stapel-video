@@ -2,7 +2,7 @@
 
 Video calls: rooms with shareable join codes, an access-level admission model (public / scope-trusted / restricted lobby) with a realtime waiting room over WebSockets, host admit/deny controls, join-token minting through a pluggable video-provider seam (LiveKit by default), a recording-egress seam (start/stop + a video.egress_ended event) that integrates with stapel-recordings by event and never by import, and a presence meter — per-connection spans fed by the media server's own join/leave webhooks, reconciled by a sweeper so a crashed client cannot bill forever, and read back as unioned presence time and a co-presence matrix for whatever prices them, partitioned by an opaque scope_key carried on the join grant so a workspace administrator can read their own people's monthly call time behind their own mandate.
 
-Contract: axes 10 · surface 55 · extension points 18 · operations 16 · error codes 62.
+Contract: axes 10 · surface 56 · extension points 18 · operations 16 · error codes 63.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Configuration axes — what a product switches on
@@ -77,13 +77,15 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   Signal one of the three lobby facts (lobby.waiting / lobby.admitted / lobby.denied) to whoever is watching a room — the one call for reaching those clients, instead of taking the channel layer or the wire envelope into your own hands. It emits through stapel-core's signal(), so the frame is the fleet's v1 envelope and delivery waits for the transaction to commit. Note what it deliberately does NOT do: with no SIGNAL_TRANSPORT configured it returns silently. A feature that must not fail quietly (a host kick, a room PIN) pairs it with a visible fallback; a silent no-op here is exactly how such a feature spends a day in production doing nothing.
 - notify_user — stapel_video.calls.realtime.notify_user
   Signal one of the four call facts (call.incoming / accepted / declined / ended) to one person — the one call for reaching a ringing client, instead of taking the channel layer or the wire envelope into your own hands. Best-effort by contract: the Call row is the truth and GET /calls/active is how a client that missed a frame recovers.
+- presentable_name — stapel_video.services.presentable_name
+  A name if others may see it, else "": one that contains an e-mail address, a phone number or a UUID, or is the user's id, is none. Call it before handing a name to the provider yourself.
 - pseudonymize_user — stapel_video.presence.pseudonymize_user
   Erase a person from the meter without destroying the meter: their user_id becomes a keyed digest, so counters and pair overlaps do not move. Already wired into the GDPR provider; deleting the spans instead silently restates closed periods.
 - purge_presence_spans — stapel_video.tasks.purge_presence_spans
   The schedulable form of span retention (400 days by default). A retention window nothing runs is a number in a settings file, and stapel_video.W004 says so at boot.
 - remove_participant — stapel_video.services.remove_participant
   instead of: stapel_video.providers.VideoProvider.remove_participant
-  Remove a person from a room: stores the refusal (denied, also for somebody without a row; a join does not undo it), then disconnects all their connections. The provider's own remove_participant only disconnects, and the media boundary keeps letting them in. The caller decides who may. Safe to repeat.
+  Remove a person from a room: stores the refusal (denied, also for somebody without a row; a join does not undo it), then disconnects them. Follows a simultaneous account merge; raises RemovalNotStored if no refusal could be stored: re-read the participants, repeat. The provider's own remove_participant only disconnects. The caller decides who may. Safe to repeat.
 - stop_egress — stapel_video.services.stop_egress
   instead of: livekit.api.LiveKitAPI.egress.stop_egress, stapel_video.providers.VideoProvider.stop_room_egress
   Stop an active recording through the configured provider — the counterpart of start_egress and the only stop worth calling: the seam is where "stopping an already-finished egress must not raise" is guaranteed, so a stop racing the natural end of a call is not an error the product has to handle.
@@ -218,7 +220,7 @@ Paths are relative to `/video/api/v1/`.
 - GET /scopes/{scope_key}/usage/ — video_api_v1_scopes_usage_retrieve
 - POST /webhook — video_api_v1_webhook_create
 
-## Error codes (62) — the StapelError envelope
+## Error codes (63) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.bad_request [400] fix_input
 - error.400.captcha_invalid [400] retry
@@ -271,6 +273,7 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.409.video_call_not_accepted [409] fix_input
 - error.409.video_call_other_session [409] fix_input
 - error.409.video_call_state [409] fix_input
+- error.409.video_join_interrupted [409] retry
 - error.410.gone [410] retry
 - error.413.payload_too_large [413] retry
 - error.415.unsupported_media_type [415] retry

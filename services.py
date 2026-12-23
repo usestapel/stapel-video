@@ -10,11 +10,11 @@ stapel-recordings model (integration is by comm event only).
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
 import uuid as _uuid
 
 from django.contrib.auth import get_user_model
-from django.core.exceptions import ValidationError
-from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
@@ -40,20 +40,52 @@ from .webhook_health import record_accepted, record_grant, record_rejected
 logger = logging.getLogger(__name__)
 
 
+class JoinInterrupted(RuntimeError):
+    """The person's row went away while they joined: the account was merged into
+    another one or erased. Nothing was granted; joining again settles it."""
+
+
+class RemovalNotStored(RuntimeError):
+    """The person's row went away while they were removed, and no refusal is stored.
+
+    Their connections were cut. Read the participants again and repeat the removal
+    with the id they are listed under now.
+    """
+
+
+#: What gives somebody away inside a name: ``x@y``, seven digits or more with
+#: nothing but phone punctuation between them, a UUID with or without its dashes.
+_NOT_A_NAME = re.compile(
+    r"\S@\S"
+    r"|\d(?:[\s().+/\u2010-\u2015-]*\d){6}"
+    r"|[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+
+
+def presentable_name(name, user_id) -> str:
+    """*name* if it can be shown to others, or "".
+
+    A name goes into media tokens, lobby frames and pushes. One that contains an
+    e-mail address, a phone number or a UUID, or is the person's id, is none.
+    """
+    name = str(name or "").strip()
+    plain = unicodedata.normalize("NFKC", name)
+    if _NOT_A_NAME.search(plain) or plain.casefold() == str(user_id).casefold():
+        return ""
+    return name
+
+
 def _display_name(user) -> str:
     """What to call this person in front of others, or "" if they gave no name.
 
-    ``get_full_name()`` of the host's user model is the seam. The name goes into
-    media tokens, lobby frames and pushes, so an e-mail address or the bare id is
-    never used for one, not even when that method falls back to it.
+    ``get_full_name()`` of the host's user model is the seam; what it answers goes
+    through :func:`presentable_name`.
     """
     getter = getattr(user, "get_full_name", None)
-    name = str((getter() if callable(getter) else "") or "").strip()
-    try:
-        validate_email(name)
-    except ValidationError:
-        return "" if name == str(getattr(user, "pk", "")) else name
-    return ""
+    return presentable_name(
+        getter() if callable(getter) else "", getattr(user, "pk", "")
+    )
 
 
 def _avatar(user) -> str:
@@ -200,6 +232,9 @@ def join_room(
     ``client_session_id`` is forwarded untouched to the provider — it is the
     caller's own id per tab and device, and a token minted without it re-ghosts
     on the next reload (see ``VideoProvider.mint_join_token``).
+
+    Raises :class:`JoinInterrupted` when the person's row, their account or the
+    room goes away meanwhile.
     """
     existing = RoomParticipant.objects.filter(room=room, user=user).first()
     if existing is not None:
@@ -211,20 +246,23 @@ def join_room(
     # refuse, and to one whose admission lookup had not answered yet. A
     # refusal that raises (503) now leaves nothing behind at all.
     admit = _should_auto_admit(room, user, request)
-    participant, created = RoomParticipant.objects.get_or_create(
-        room=room,
-        user=user,
-        defaults={
-            "status": (
-                ParticipantStatus.ADMITTED if admit else ParticipantStatus.WAITING
-            ),
-            "role": (
-                ParticipantRole.HOST
-                if room.created_by_id == user.pk
-                else ParticipantRole.GUEST
-            ),
-        },
-    )
+    try:
+        participant, created = RoomParticipant.objects.get_or_create(
+            room=room,
+            user=user,
+            defaults={
+                "status": (
+                    ParticipantStatus.ADMITTED if admit else ParticipantStatus.WAITING
+                ),
+                "role": (
+                    ParticipantRole.HOST
+                    if room.created_by_id == user.pk
+                    else ParticipantRole.GUEST
+                ),
+            },
+        )
+    except IntegrityError as exc:  # no such account or room any more
+        raise JoinInterrupted("the account or the room is gone") from exc
     if not created:
         # Raced with a concurrent join; the row that won decides.
         return _rejoin(room, participant, user, request, client_session_id)
@@ -268,8 +306,10 @@ def _rejoin(
         participant, ParticipantStatus.ADMITTED if admit else ParticipantStatus.WAITING,
         left_at=None if admit else left_at,
     ):
-        participant.refresh_from_db()
-        return _rejoin(room, participant, user, request, client_session_id)
+        current = RoomParticipant.objects.filter(pk=participant.pk, user=user).first()
+        if current is None:
+            raise JoinInterrupted("the participant row is gone or somebody else's")
+        return _rejoin(room, current, user, request, client_session_id)
     if admit:
         return _admitted(room, participant, user, client_session_id)
     return _wait(room, participant, user)
@@ -277,9 +317,9 @@ def _rejoin(
 
 def _move(participant: RoomParticipant, status: str, **also) -> bool:
     """Change the status, if the row still has the one *participant* was read
-    with. Returns whether it did."""
+    with and is still theirs (``user.merged`` moves rows). Returns whether it did."""
     moved = RoomParticipant.objects.filter(
-        pk=participant.pk, status=participant.status
+        pk=participant.pk, user_id=participant.user_id, status=participant.status
     ).update(status=status, **also)
     if moved:
         for name, value in {"status": status, **also}.items():
@@ -416,31 +456,82 @@ def remove_participant(room: Room, user_id) -> RoomParticipant | None:
     hold still opens the room until it expires.
 
     Somebody who has no row gets one that refuses them: they may be in the room with
-    a token the host minted. Returns the row, or None if there is no such user; they
-    are disconnected either way. A provider failure is raised, after the refusal was
-    stored. Calling again is safe and repeats the disconnect. Undone by :func:`clear_denials`.
+    a token the host minted. If their account is merged into another one meanwhile,
+    the refusal lands on the row of the surviving account, and both are disconnected.
+    An account that was absorbed *before* the call is not followed: its id refuses
+    that id only.
+
+    Returns the row that refuses them, whose ``user_id`` may therefore be another
+    than *user_id*, or None if there is no such user; they are disconnected either
+    way. A provider failure is raised, after the refusal was stored. Calling again is
+    safe and repeats the disconnect. Undone by :func:`clear_denials`.
+
+    Raises:
+        RemovalNotStored: the row went away meanwhile and no refusal is stored. The
+            connections of *user_id* are cut.
     """
-    participant = None
-    if get_user_model().objects.filter(pk=user_id).exists():
-        participant, _ = RoomParticipant.objects.get_or_create(
-            room=room, user_id=user_id,
-            # Gone before ``joined_at``, which the insert sets: never in the room.
-            defaults={"status": ParticipantStatus.DENIED, "left_at": timezone.now()},
-        )
-    if participant is not None:
+    room_ref = room.provider_room_ref or room.join_code
+    try:
+        participant = _refuse(room, user_id)
+    except RemovalNotStored:
+        # Now, not after a commit: this error may roll the caller's transaction back.
+        try:
+            get_video_provider().remove_participant(room_ref, user_id)
+        except Exception:
+            logger.exception("video: could not disconnect somebody from %s", room_ref)
+        raise
+    identities = [user_id]
+    if participant is not None and str(participant.user_id) != str(user_id):
+        identities.append(participant.user_id)
+    transaction.on_commit(lambda: _disconnect(room_ref, identities))
+    return participant
+
+
+#: How often a removal looks for a row that keeps going away.
+_REFUSAL_TRIES = 5
+
+
+def _refuse(room: Room, user_id) -> RoomParticipant | None:
+    """Store ``DENIED`` for this person and return the row that says so; None for
+    nobody. The update waits for a merge that holds the row, and finds it afterwards
+    under the surviving account (``actions.handle_user_merged`` keeps the guest's row)."""
+    for attempt in range(_REFUSAL_TRIES):
+        if not get_user_model().objects.filter(pk=user_id).exists():
+            if attempt:
+                break
+            return None
+        try:
+            participant, _ = RoomParticipant.objects.get_or_create(
+                room=room, user_id=user_id,
+                # Gone before ``joined_at``, which the insert sets: never in the room.
+                defaults={"status": ParticipantStatus.DENIED, "left_at": timezone.now()},
+            )
+        except IntegrityError:  # the account went between the two statements
+            continue
         was_waiting = participant.status == ParticipantStatus.WAITING
-        # Whatever the row says by now: a removal wins over a join.
-        RoomParticipant.objects.filter(pk=participant.pk).update(
-            status=ParticipantStatus.DENIED
-        )
-        participant.status = ParticipantStatus.DENIED
+        with transaction.atomic():
+            # Whatever the row says by now: a removal wins over a join.
+            if not RoomParticipant.objects.filter(pk=participant.pk).update(
+                status=ParticipantStatus.DENIED
+            ):
+                continue
+            participant = RoomParticipant.objects.get(pk=participant.pk)
         if was_waiting:
             _tell_denied(room, participant)
-    room_ref = room.provider_room_ref or room.join_code
-    transaction.on_commit(
-        lambda: get_video_provider().remove_participant(room_ref, user_id)
-    )
-    return participant
+        return participant
+    raise RemovalNotStored(f"the participant row went away in {room.join_code}")
+
+
+def _disconnect(room_ref: str, identities) -> None:
+    """Cut the connections of every one of these users, then raise what failed."""
+    failure = None
+    for user_id in identities:
+        try:
+            get_video_provider().remove_participant(room_ref, user_id)
+        except Exception as exc:
+            failure = failure or exc
+    if failure is not None:
+        raise failure
 
 
 def clear_denials(participants) -> int:

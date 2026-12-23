@@ -82,6 +82,7 @@ def test_admit_unknown_participant_404(api_client, user, other_user):
 
 @pytest.mark.parametrize("full_name, shown", [
     ("", ""), ("Ada Lovelace", "Ada Lovelace"), ("alice@example.com", ""), ("{pk}", ""),
+    ("Ann <a@b.io>", ""),
 ])
 def test_a_name_is_never_an_address_or_an_id(user, other_user, monkeypatch, full_name, shown):
     """In the lobby frame, the media token and both pushes; a person without a name
@@ -111,3 +112,30 @@ def test_a_name_is_never_an_address_or_an_id(user, other_user, monkeypatch, full
     assert frames[0]["user_name"] == shown
     assert FakeProvider.mints[0][2] == FakeProvider.call_mints[0][2] == shown
     assert user.email not in str([pushes, frames, FakeProvider.mints, FakeProvider.call_mints])
+
+
+@pytest.mark.parametrize("name", [
+    "Ada Lovelace", "\u0410\u043d\u043d\u0430-\u041c\u0430\u0440\u0438\u044f", "Ann @ Acme", "@ann", "R2-D2", "Louis XIV", "Agent 007",
+    "Room 12, floor 3", "Ann (2nd)", "Facade Decade",
+])
+def test_an_ordinary_name_is_shown(name):
+    from stapel_video.services import presentable_name
+
+    assert presentable_name(f" {name} ", 42) == name
+
+
+@pytest.mark.parametrize("name", [
+    None, "  ", "a@b.io", "Ann <a@b.io>", "Ann a@b.io", "mailto:a@b.io", "ann@localhost",
+    "ann\uff20example.com", '"a b"@c.io',
+    "+7 916 123-45-67", "+15550100123", "(555) 010-0123", "555.010.0123", "Ann +44 20 7946 0958",
+    "\u0661\u0662\u0663\u0664\u0665\u0666\u0667",
+    "3fa85f64-5717-4562-b3fc-2c963f66afa6", "3FA85F64-5717-4562-B3FC-2C963F66AFA6",
+    "3fa85f6457174562b3fc2c963f66afa6", "{3fa85f64-5717-4562-b3fc-2c963f66afa6}",
+    "urn:uuid:3fa85f64-5717-4562-b3fc-2c963f66afa6",
+    "User 3fa85f64-5717-4562-b3fc-2c963f66afa6",
+    "42", "Ada-1",
+])
+def test_an_address_a_number_or_an_id_is_not_a_name(name):
+    from stapel_video.services import presentable_name
+
+    assert presentable_name(name, "ada-1" if name == "Ada-1" else 42) == ""

@@ -68,10 +68,12 @@ def handle_profile_changed(event):
     if not user_id:
         logger.error("profile.changed event without user_id: %s", event.event_id)
         return
-    display_name = event.payload.get("display_name") or ""
 
     from .live_rooms import get_live_rooms_provider
     from .providers import get_video_provider
+    from .services import presentable_name
+
+    display_name = presentable_name(event.payload.get("display_name"), user_id)
 
     room_refs = [ref for ref in get_live_rooms_provider().live_rooms_for_user(user_id) if ref]
     if not room_refs:
@@ -126,9 +128,11 @@ def handle_user_merged(event):
     * :class:`~stapel_video.models.RoomParticipant` — ``user``. Deduplicated
       against ``video_participant_uniq`` first: where both accounts have a
       row in one room the survivor's own admission stays and the guest's is
-      dropped. An admission is state, and re-derivable — the person knocks
-      again and the lobby answers. Nobody is ejected by the drop: a live
-      connection lives on the provider and in the meter, and the meter moves.
+      dropped. The row that stays is the guest's, with the survivor's values,
+      so that a removal waiting for either row finds the person: by the row it
+      has read, or by the surviving account. An admission is state, and
+      re-derivable — the person knocks again and the lobby answers.
+      Nobody is ejected by the drop: a live connection lives on the provider and in the meter, and the meter moves.
       One thing the guest's row does pass on: a refusal. ``DENIED`` on either
       side is ``DENIED`` afterwards, or signing in would undo a removal; except
       in a room either account opened, which its host cannot be shut out of.
@@ -201,8 +205,9 @@ def handle_user_merged(event):
             into_user_id = str(key.to_python(into_user_id))
             if from_user_id == into_user_id:
                 return
-            # Locked, so that a removal lands either before this read or after
-            # the commit, and stands in both cases.
+            # Locked until the commit: a removal is either read here, or waits and
+            # is stored on what this leaves behind. Unlocked, one that came between
+            # this read and the writes below would be overwritten.
             admissions = list(
                 RoomParticipant.objects.select_for_update(of=("self",))
                 .filter(user_id__in=(from_user_id, into_user_id))
@@ -254,22 +259,26 @@ def handle_user_merged(event):
         for admission in guest_admissions:
             own = survivors_own.get(admission.room_id)
             if own is not None:
-                # The survivor already has a row in this room: theirs stays,
-                # with its status, role and joined_at. Reassigning would
-                # violate video_participant_uniq. A refusal is kept from either.
-                kept = RoomParticipant.objects.filter(pk=own.pk)
+                # The survivor already has a row in this room, and one of the two
+                # has to go (video_participant_uniq). The survivor's status, role
+                # and times stay, on the guest's row; a refusal is kept from either.
+                kept = {
+                    name: getattr(own, name)
+                    for name in ("status", "role", "joined_at", "left_at")
+                }
                 host = str(admission.room.created_by_id)
-                if host == str(from_user_id):
-                    kept.update(role=ParticipantRole.HOST)
-                    kept.filter(status=own.status).update(
-                        status=ParticipantStatus.ADMITTED
-                    )
+                if host == from_user_id:
+                    kept["role"] = ParticipantRole.HOST
+                    kept["status"] = ParticipantStatus.ADMITTED
                 elif (
                     admission.status == ParticipantStatus.DENIED
-                    and host != str(into_user_id)
+                    and host != into_user_id
                 ):
-                    kept.update(status=ParticipantStatus.DENIED)
-                admission.delete()
+                    kept["status"] = ParticipantStatus.DENIED
+                own.delete()
+                RoomParticipant.objects.filter(pk=admission.pk).update(
+                    user_id=into_user_id, **kept
+                )
                 dropped_admissions += 1
                 continue
             moved = RoomParticipant.objects.filter(pk=admission.pk)

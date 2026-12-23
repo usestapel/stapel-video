@@ -23,7 +23,7 @@ from stapel_core.django.api.permissions import (
 )
 
 from . import services
-from .admission import RemovalFailed, verdict_for_request
+from .admission import RemovalFailed, _no_method_named, verdict_for_request
 from .dto import (
     AdmitResponse,
     DenyResponse,
@@ -45,6 +45,7 @@ from .errors import (
     ERR_404_PARTICIPANT_NOT_FOUND,
     ERR_404_ROOM_NOT_FOUND,
     ERR_404_SCOPE_NOT_FOUND,
+    ERR_409_JOIN_INTERRUPTED,
 )
 from .ice import ice_servers_for
 from .models import AccessLevel, ParticipantRole, ParticipantStatus
@@ -263,9 +264,12 @@ class RoomJoinView(SerializerSeamMixin, APIView):
             return StapelErrorResponse(404, ERR_404_ROOM_NOT_FOUND)
         ser = self.get_request_serializer_class()(data=request.data or {})
         ser.is_valid(raise_exception=True)
-        result = services.join_room(
-            request.user, room, request, ser.validated_data.client_session_id
-        )
+        try:
+            result = services.join_room(
+                request.user, room, request, ser.validated_data.client_session_id
+            )
+        except services.JoinInterrupted:
+            return StapelErrorResponse(409, ERR_409_JOIN_INTERRUPTED)
         if result["status"] == "denied":
             return StapelErrorResponse(403, ERR_403_JOIN_DENIED)
         response_cls = self.get_response_serializer_class()
@@ -549,8 +553,9 @@ class MediaAdmissionView(APIView):
     204 lets the connection through. 403 refuses it, also when no token was
     presented at all, and any method but GET, of this request or of the original one
     (``X-Original-Method``): the media server reads a token from a form body, which
-    is not seen here. 503 means there is no verdict: a client may retry it, and
-    stops on a 403. The body is always empty.
+    is not seen here. 503 means there is no verdict, also when the proxy did not name
+    the original method: a client may retry it, and stops on a 403. The body is
+    always empty.
 
     The request headers hold a live credential, so Django's own report of a 4xx or
     5xx, which passes the request on to loggers and mail, is switched off. What is
@@ -577,14 +582,20 @@ class MediaAdmissionView(APIView):
                 ),
             ),
             OpenApiParameter(
-                "X-Original-Method", str, OpenApiParameter.HEADER,
-                description="The original request's method; anything but GET is refused.",
+                "X-Original-Method", str, OpenApiParameter.HEADER, required=True,
+                description=(
+                    "The original request's method; anything but GET is refused, "
+                    "and without it there is no verdict (503)."
+                ),
             ),
         ],
         responses={204: None, 403: None, 503: None},
     )
     def get(self, request):  # noqa: R007
-        if request.META.get("HTTP_X_ORIGINAL_METHOD", "GET").upper() != "GET":
+        method = request.META.get("HTTP_X_ORIGINAL_METHOD")
+        if not method:
+            return self._answer(_no_method_named())
+        if method.upper() != "GET":
             return self._answer(False)
         return self._answer(verdict_for_request(
             request.META.get("HTTP_X_ORIGINAL_URI"),

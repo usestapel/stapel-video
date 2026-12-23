@@ -210,7 +210,7 @@ def verdict_for_request(
     try:
         grant = get_video_provider().read_token(token)
     except InvalidMediaToken as exc:
-        logger.info("video: refused a media token: %s", exc)
+        _log(logging.INFO, "refused", "video: refused a media token: %s", exc)
         return False
     except Exception as exc:
         # No traceback: its frames hold the token, and so may the message.
@@ -221,6 +221,19 @@ def verdict_for_request(
         )
         return None
     return verdict_for(grant)
+
+
+def _no_method_named() -> None:
+    """No verdict: the proxy did not say which method the client used.
+
+    A subrequest is a GET whatever was sent, so a POST, whose form body may carry
+    another token, cannot be told from a GET.
+    """
+    _log(
+        logging.ERROR, "no method",
+        "video: the media admission request has no X-Original-Method header; "
+        "the proxy has to send it",
+    )
 
 
 def _token_from(uri: str, authorization: str) -> str | None:
