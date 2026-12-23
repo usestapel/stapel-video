@@ -6,6 +6,9 @@ provider with :func:`get_video_provider`.
 """
 from .base import (
     METADATA_SCOPE_KEY,
+    METADATA_USER_ID,
+    InvalidMediaToken,
+    MediaGrant,
     VideoProvider,
     VideoProviderError,
     split_identity,
@@ -26,6 +29,9 @@ def get_video_provider() -> VideoProvider:
 
 __all__ = [
     "METADATA_SCOPE_KEY",
+    "METADATA_USER_ID",
+    "InvalidMediaToken",
+    "MediaGrant",
     "VideoProvider",
     "VideoProviderError",
     "get_video_provider",

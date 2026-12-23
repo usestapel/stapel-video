@@ -22,6 +22,7 @@ from .views import (
     LobbyAdmitView,
     LobbyDenyView,
     RoomDetailView,
+    MediaAdmissionView,
     RoomJoinView,
     RoomListCreateView,
     RoomParticipantsView,
@@ -92,6 +93,10 @@ urlpatterns = [
         "calls/<uuid:call_id>/token",
         CallTokenView.as_view(),
         name="video-call-token",
+    ),
+    # Asked by the reverse proxy before it opens a media connection.
+    path(
+        "media/admission", MediaAdmissionView.as_view(), name="video-media-admission"
     ),
     path("webhook", WebhookIngressView.as_view(), name="video-webhook"),
 ]

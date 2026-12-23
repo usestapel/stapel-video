@@ -17,6 +17,7 @@ contract is a capability the product has to reach the vendor SDK for directly
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 
 class VideoProviderError(Exception):
@@ -32,6 +33,75 @@ class VideoProviderError(Exception):
 #: implementation gets subtly wrong, and the symptom is a whole tenant's
 #: usage silently reading as unscoped.
 METADATA_SCOPE_KEY = "stapel_scope_key"
+
+#: The key the token's user id is stated under, in the same blob. The identity
+#: carries the id too, but only joined to the session with a separator an id may
+#: itself contain.
+METADATA_USER_ID = "stapel_user_id"
+
+
+class InvalidMediaToken(VideoProviderError):
+    """The token is not one this deployment signed for a join, or has expired."""
+
+
+@dataclass(frozen=True)
+class MediaGrant:
+    """What a verified media token says: who may join which room.
+
+    Attributes:
+        room: The room name the token is for.
+        identity: The connection identity, as the media server knows it. Opaque.
+        user_id: The person, or None for a token that does not state one: minted
+            before 0.16.0, or its metadata was overwritten since. Compare with
+            :meth:`belongs_to`, which serves both.
+        kind: ``standard`` for a person's connection; ``egress``, ``ingress``,
+            ``sip``, ``agent`` or another name for the media server's own.
+    """
+
+    room: str
+    identity: str
+    user_id: str | None = None
+    kind: str = "standard"
+
+    def belongs_to(self, user_id) -> bool:
+        """Is this grant *user_id*'s?
+
+        Without a stated user the identity is compared with the given id, never
+        cut up to guess one. Two ids of which one is the other plus an
+        underscore can then both match.
+        """
+        if self.user_id is not None:
+            return self.user_id == str(user_id)
+        return identity_belongs_to(self.identity, user_id)
+
+    @property
+    def connection_id(self) -> str | None:
+        """The session part of the identity; None when no user is stated."""
+        if self.user_id is None:
+            return None
+        return _connection_of(self.identity, self.user_id)
+
+
+def identity_belongs_to(identity: str, user_id) -> bool:
+    """Was this identity minted for *user_id*? The separator is part of the
+    comparison, so user 1 never matches user 12."""
+    user_id = str(user_id)
+    return identity == user_id or identity.startswith(f"{user_id}_")
+
+
+def _connection_of(identity: str, user_id: str) -> str:
+    return identity if identity == user_id else identity[len(user_id) + 1:]
+
+
+def stated_user(identity: str, value) -> str | None:
+    """The user id a connection's metadata states, if the identity bears it out.
+
+    A participant may be allowed to rewrite its metadata but never its identity,
+    so a stated id the identity does not begin with is ignored.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    return value if identity_belongs_to(identity, value) else None
 
 
 class VideoProvider(ABC):
@@ -336,7 +406,9 @@ class VideoProvider(ABC):
              "participant": {"identity": str, "user_id": str,
                              "connection_id": str, "name": str,
                              "joined_at": datetime | None,
-                             "scope_key": str | None} | None,
+                             "scope_key": str | None,
+                             "kind": str | None,
+                             "stated_user_id": str | None} | None,
              "egress_id": str | None,
              "status": str | None,
              "storage_key": str | None}
@@ -365,8 +437,30 @@ class VideoProvider(ABC):
         decomposition: only the provider knows where it stashed the value, so
         only the provider can hand it back.
 
+        ``participant["kind"]`` tells a person's connection (``standard``) from
+        the media server's own (``egress``, ``ingress``, ``sip``, ``agent``, …),
+        and ``participant["stated_user_id"]`` is the user id read from the
+        metadata (:func:`stated_user`). ``None``, or an absent key, means "not
+        known": the ``webhook`` media boundary never removes a participant whose
+        kind is not known.
+
         Raise :class:`VideoProviderError` if the signature is invalid or the
         body is malformed — the ingress endpoint turns that into a 400.
+        """
+        raise NotImplementedError
+
+    def read_token(self, token: str) -> MediaGrant:
+        """Verify a media token this provider minted and say what it grants.
+
+        The opposite of :meth:`mint_join_token`, for the media admission check
+        (:mod:`stapel_video.admission`). Signature, issuer and validity period
+        are checked first; nothing in an unverified token is returned.
+
+        Raise :class:`InvalidMediaToken` for a token that must be refused, and
+        anything else when no verdict on it is possible (no key configured).
+
+        Default ``NotImplementedError``: a provider that cannot read its tokens
+        stays valid, and the admission endpoint answers 503.
         """
         raise NotImplementedError
 

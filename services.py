@@ -354,11 +354,18 @@ def handle_webhook(body: bytes, auth_header: str) -> dict:
     server sends (track_published, room_started, …) is not addressed to us,
     and answering 4xx would make the provider retry a delivery that was
     perfectly correct.
+
+    The media boundary is applied after the handler and whatever it did
+    (:func:`stapel_video.admission.enforce_on_join`).
     """
+    from .admission import enforce_on_join
     from .webhooks import get_webhook_handler
 
     parsed = get_video_provider().parse_webhook(body, auth_header)
     handler = get_webhook_handler(parsed.get("event") or "")
-    if handler is not None:
-        handler(parsed)
+    try:
+        if handler is not None:
+            handler(parsed)
+    finally:
+        enforce_on_join(parsed)
     return parsed

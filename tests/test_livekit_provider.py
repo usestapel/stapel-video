@@ -205,8 +205,10 @@ def test_metadata_is_always_json_even_without_an_avatar(livekit_provider):
     with_avatar = _minted(livekit_provider, "r", 42, "Alice", "https://a/x.png")
     without = _minted(livekit_provider, "r", 42, "Alice")
     # Never "sometimes absent": every client parses one shape.
-    assert json.loads(with_avatar.metadata) == {"avatar": "https://a/x.png"}
-    assert json.loads(without.metadata) == {"avatar": ""}
+    assert json.loads(with_avatar.metadata) == {
+        "avatar": "https://a/x.png", "stapel_user_id": "42",
+    }
+    assert json.loads(without.metadata) == {"avatar": "", "stapel_user_id": "42"}
 
 
 def test_start_room_egress_posts_composite_request(livekit_provider):

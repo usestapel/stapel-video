@@ -82,7 +82,9 @@
   /calls/active`, `GET /calls/{id}`, `accept` / `decline` / `hangup` /
   `token`), one tenant's per-month usage
   (`GET /video/api/v1/scopes/{scope_key}/usage/`, mandate-gated in that very
-  scope), and a signed provider webhook ingress. DTO/serializer seams +
+  scope), the media admission check a reverse proxy asks
+  (`GET /video/api/v1/media/admission`, § 4h), and a signed provider webhook
+  ingress. DTO/serializer seams +
   OpenAPI (drf-spectacular).
 - **comm surface** — calls `chat.conversation_participants` (call gate) and
   `chat.post_system_message` (thread line) BY NAME through configurable seams,
@@ -484,6 +486,73 @@ be empty outside DEBUG or a `prototype` posture stage, and when TURN URLs are
 set without a secret. It cannot see ICE servers the media server announces in
 its own handshake.
 
+### 4h. Media boundary — `MEDIA_BOUNDARY` / `MEDIA_ADMISSION_RESOLVER`
+
+**The gap.** The media server accepts an issued token until it expires. Measured
+on self-hosted LiveKit 1.10.0 and 1.13.6: removing a participant or deleting a
+room disconnects people and revokes no token, `revoke_token_ts` had no effect,
+and joining re-creates a deleted room. So a person who was removed, or whose call
+ended, can come back with the token they hold. `MEDIA_BOUNDARY` declares what
+stops them:
+
+| Value | What refuses them |
+|---|---|
+| `""` (default) | nothing; `stapel_video.W011` says so at boot |
+| `proxy` | the reverse proxy asks the admission endpoint before every media connection. Also removes a refused join, as `webhook` does |
+| `webhook` | they are removed when `participant_joined` is reported. A mitigation: a client that keeps rejoining gets moments of media each time |
+| `accepted_none` | nothing, and that is accepted (`stapel_video.I001`) |
+
+Any other value is `stapel_video.E012`.
+
+**`proxy` protects only if the media server's signalling port cannot be reached
+from outside except through the proxy.** Otherwise a token holder dials the port
+directly and the check never runs. Nothing in this package can see that.
+
+**The endpoint.** `GET /video/api/v1/media/admission` is always mounted. The
+proxy sends `X-Original-URI` (the raw request target, with its query) and
+`X-Original-Authorization`, and gets an empty 204 (let in), 403 (refuse) or 503
+(no verdict). A web client stops retrying on a 403, so everything that could not
+be found out is 503, including a missing `X-Original-URI`. The token is the only
+credential: its signature, issuer and validity period are checked before any
+query. A request that carries two tokens, or spells `access_token` another way,
+is refused, because the media server might read the other one. The endpoint is
+not throttled here, since all its requests come from the proxy's address.
+
+**The default rule** (`stapel_video.admission.admitted_by_rows`): in a live call,
+the caller, and the callee once they accepted; in a room, a participant who is
+`admitted` or `left`. `waiting` and `denied` are refused, and so is a room name
+this module does not know. `left` is let in because the row is one per person
+while tabs are many, and a token exists only for somebody who was admitted.
+
+**The resolver.** A host with its own rooms points `MEDIA_ADMISSION_RESOLVER` at
+`(grant: MediaGrant) -> bool | None`:
+
+```python
+def may_connect(grant):
+    members = Membership.objects.filter(room__name=grant.room)
+    mine = [m for m in members if grant.belongs_to(m.user_id)]
+    return bool(mine) and all(not m.removed for m in mine)
+```
+
+Only a literal `True` lets in and only a literal `False` refuses; `None`, any
+other value and an exception are no verdict. It must be a plain function (`E013`).
+`grant.room` is the media room name, `grant.user_id` the person and
+`grant.connection_id` the session. `user_id` is read from the token's metadata
+(`providers.base.METADATA_USER_ID`), never cut out of the identity. It is `None`
+for a token minted before 0.16.0 or one whose metadata was overwritten:
+`belongs_to` compares the identity with a known id then, and works for both.
+
+**The media server's own participants** (egress, ingress, SIP, agents) are never
+judged, on either path. They are told apart by the token's signed kind and grant,
+not by their name; the `webhook` line also leaves alone a participant whose kind
+the provider does not report.
+
+A host that receives provider webhooks in its own view calls
+`stapel_video.admission.enforce_on_join(parsed)` there. An out-of-tree provider
+implements `read_token` for the endpoint, and puts `kind` and `stated_user_id` on
+webhook participants for the removal; without them the answers are 503 and
+"remove nobody".
+
 ### 5. Webhook dispatch — `WEBHOOK_HANDLERS` (**merge** registry)
 
 Which provider event runs which handler, in the fleet's standard three-layer
@@ -640,6 +709,8 @@ environment variable -> default. Read lazily at call time.
 | `LIVE_ROOMS_PROVIDER` | `…live_rooms.DefaultLiveRoomsProvider` | seam (dotted path), guarded by E008 |
 | `DEFAULT_ACCESS_LEVEL` | `restricted` | **axis** (public\|scope_trusted\|restricted) |
 | `DEFAULT_ADMIT_REQUIRED` | `True` | **axis** (bool) |
+| `MEDIA_BOUNDARY` | `""` | **axis** (`proxy`\|`webhook`\|`accepted_none`) — what refuses a token holder who was removed (§ 4h), guarded by W011/E012 |
+| `MEDIA_ADMISSION_RESOLVER` | `…admission.admitted_by_rows` | seam (dotted path) — who may open a media connection (§ 4h), guarded by E013 |
 | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `""` | tuning (default provider) |
 | `JOIN_TOKEN_TTL_SECONDS` | `3600` | tuning |
 | `EGRESS_S3_*` | `""` | tuning (default-provider egress store) |

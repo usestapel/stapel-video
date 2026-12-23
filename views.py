@@ -6,6 +6,7 @@ The participants listing uses stapel-core's ``AnchorPagination`` (limit/offset
 is forbidden shelf-wide). The webhook ingress is unauthenticated — the provider
 signs it, and ``services.handle_webhook`` verifies the signature.
 """
+from django.http import HttpResponse
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import permissions, status
 from rest_framework.throttling import ScopedRateThrottle
@@ -18,6 +19,7 @@ from stapel_core.django.api.permissions import (
 )
 
 from . import services
+from .admission import verdict_for_request
 from .dto import (
     AdmitResponse,
     DenyResponse,
@@ -522,6 +524,47 @@ def _months(raw) -> int:
     if value < 1:
         raise ValueError(f"months must be positive, got {value}")
     return value
+
+
+@extend_schema(tags=["Video"])
+class MediaAdmissionView(APIView):
+    """``GET /video/api/v1/media/admission`` — may this media connection open?
+
+    Asked by the reverse proxy in front of the media server, once per connection
+    (nginx ``auth_request``), not by clients. ``X-Original-URI`` carries the
+    original request target with its query and ``X-Original-Authorization`` the
+    original header; the signed media token in either is the only credential
+    read.
+
+    204 lets the connection through. 403 refuses it. 503 means there is no
+    verdict: a client may retry it, and stops on a 403. The body is always empty.
+    """
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes: list = []
+    # Every request comes from the proxy's own address; limit it at the proxy.
+    throttle_classes: list = []
+
+    def perform_content_negotiation(self, request, force=False):
+        # The proxy forwards the client's Accept; there is no body to negotiate.
+        return super().perform_content_negotiation(request, force=True)
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("X-Original-URI", str, OpenApiParameter.HEADER, required=True),
+            OpenApiParameter("X-Original-Authorization", str, OpenApiParameter.HEADER),
+        ],
+        responses={204: None, 403: None, 503: None},
+    )
+    def get(self, request):  # noqa: R007
+        verdict = verdict_for_request(
+            request.META.get("HTTP_X_ORIGINAL_URI"),
+            request.META.get("HTTP_X_ORIGINAL_AUTHORIZATION"),
+        )
+        return HttpResponse(
+            status={True: 204, False: 403, None: 503}[verdict],
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 @extend_schema(tags=["Video"])

@@ -319,6 +319,46 @@
         }
       }
     },
+    "/video/api/v1/media/admission": {
+      "get": {
+        "operationId": "video_api_v1_media_admission_retrieve",
+        "description": "``GET /video/api/v1/media/admission`` — may this media connection open?\n\nAsked by the reverse proxy in front of the media server, once per connection\n(nginx ``auth_request``), not by clients. ``X-Original-URI`` carries the\noriginal request target with its query and ``X-Original-Authorization`` the\noriginal header; the signed media token in either is the only credential\nread.\n\n204 lets the connection through. 403 refuses it. 503 means there is no\nverdict: a client may retry it, and stops on a 403. The body is always empty.\n\n**Permissions:** `AllowAny`",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Original-Authorization",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Original-URI",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "tags": [
+          "Video"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "No response body"
+          },
+          "403": {
+            "description": "No response body"
+          },
+          "503": {
+            "description": "No response body"
+          }
+        }
+      }
+    },
     "/video/api/v1/rooms": {
       "post": {
         "operationId": "video_api_v1_rooms_create",

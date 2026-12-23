@@ -36,6 +36,9 @@ The extension seams (see MODULE.md):
   points this at a ~20-line adapter over the tables it actually writes.
   ``checks.py`` refuses to boot a deployment where the default cannot hold.
 
+- ``MEDIA_ADMISSION_RESOLVER`` — may the holder of this media token connect right
+  now? Yes, no, or no verdict. Asked according to the ``MEDIA_BOUNDARY`` axis.
+
 Two more **config axes** (capability-config.md §16) set room defaults at
 creation time when the client does not specify them:
 
@@ -219,6 +222,19 @@ DEFAULTS = {
     "LIVEKIT_API_SECRET": "",
     # Join-token time-to-live in seconds.
     "JOIN_TOKEN_TTL_SECONDS": 3600,
+    # ── Who may open a media connection (stapel_video.admission) ──────
+    # AXIS. What refuses somebody who still holds a valid media token after
+    # they were removed or their call ended; the media server does not.
+    #   "proxy"         - the reverse proxy asks GET media/admission first;
+    #   "webhook"       - they are removed after the join is reported;
+    #   "accepted_none" - nothing does, and that is accepted;
+    #   ""              - undeclared: nothing does (stapel_video.W011).
+    "MEDIA_BOUNDARY": "",
+    # Dotted path to `(grant: MediaGrant) -> bool | None`: True lets the
+    # connection in, False refuses it, None (or anything else, or an
+    # exception) is "no verdict", answered 503. The default reads this
+    # module's calls and rooms; a host with its own rooms points it at its own.
+    "MEDIA_ADMISSION_RESOLVER": "stapel_video.admission.admitted_by_rows",
     # ── ICE servers handed to the browser (stapel_video.ice) ──────────
     # Added to the media SDK's ICE configuration via `ice_servers` on every
     # grant. Empty by default: no third-party host is a default. STUN URLs,
@@ -295,6 +311,7 @@ video_settings = AppSettings(
         "LIVE_ROOMS_PROVIDER",
         "USAGE_AUTHORIZER",
         "CALL_AUTHORIZER",
+        "MEDIA_ADMISSION_RESOLVER",
     ),
     # Keys that must NOT fall back to an environment variable. AppSettings
     # reads os.environ for every key not listed here and hands back the raw

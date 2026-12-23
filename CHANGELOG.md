@@ -8,6 +8,12 @@
   and the `is_member` / `resolve` methods of `SCOPE_PROVIDER` must be plain
   (non-async) functions. A yes must be a literal `True`: wrap a truthy result in
   `bool(...)`. `resolve` must return a string, so wrap a UUID in `str(...)`.
+- **Declare `MEDIA_BOUNDARY`**, or `stapel_video.W011` warns at boot. MODULE.md
+  § 4h says what each value needs. Tokens minted by 0.15.0 are accepted by the
+  new check, so it can be switched on while they are in use.
+- **An out-of-tree `VideoProvider`** keeps working. Without `read_token` the
+  admission endpoint answers 503, and without `kind` on webhook participants the
+  `webhook` boundary removes nobody.
 
 ### Behaviour changes
 
@@ -27,10 +33,25 @@ All of these apply at default settings.
   request names a different one. It minted a token, which moved the call. The
   same session, or none, gets a token as before.
 
+- **Media tokens state their user** in the metadata, as `stapel_user_id`. The
+  connection identity is unchanged.
+
 ### Added
 
+- `GET /video/api/v1/media/admission`: whether the holder of a media token may
+  open a connection now, for a reverse proxy to ask before each one. 204, 403, or
+  503 when there is no verdict.
+- `MEDIA_BOUNDARY` (empty): what refuses somebody who still holds a media token
+  after a removal or the end of a call: `proxy`, `webhook` or `accepted_none`.
+  `stapel_video.W011` while undeclared, `I001` for `accepted_none`, `E012` for an
+  unknown value.
+- `MEDIA_ADMISSION_RESOLVER`: the rule itself, answering yes, no or no verdict.
+  The default reads this module's calls and rooms.
+- `VideoProvider.read_token`, and `kind` and `stated_user_id` on the participants
+  of `parse_webhook` and `list_participants`.
 - `stapel_video.E013`: an authorisation callable is an async function, a class, a
   generator or (for `CALL_AUTHORIZER`) missing, so it would refuse everybody.
+  It covers `MEDIA_ADMISSION_RESOLVER` too.
 
 ### Fixed
 

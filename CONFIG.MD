@@ -10,7 +10,7 @@ Every key is read through `video_settings` (`stapel_video.conf.AppSettings`,
 namespace `STAPEL_VIDEO`). Resolution order per key: `settings.STAPEL_VIDEO`
 dict → a flat Django setting of the same name → environment variable → the
 default below. `VIDEO_PROVIDER`, `DEFAULT_ACCESS_LEVEL` and
-`DEFAULT_ADMIT_REQUIRED` — and, since 0.11.0, `CALL_RING_TIMEOUT_SECONDS`,
+`DEFAULT_ADMIT_REQUIRED`, `MEDIA_BOUNDARY` — and, since 0.11.0, `CALL_RING_TIMEOUT_SECONDS`,
 `CALL_MAX_DURATION_SECONDS`, `CALL_RECONNECT_GRACE_SECONDS`,
 `CALL_NOTIFY_ON_RING`, `CALL_NOTIFY_WHEN_LIVE` and `CALL_AUTHORIZER` — are
 CTO-facing config axes (capability-config.md §16); the `LIVEKIT_*` / `EGRESS_*`
@@ -25,6 +25,8 @@ credentials are tuning knobs for the default provider.
 | LIVE_ROOMS_PROVIDER | env | dotted path to a LiveRoomsProvider — "which calls is this user in right now" for the profile.changed rename. Default reads this module's own tables; a host running its own rooms MUST point this at its adapter (system check stapel_video.E008 refuses to boot otherwise). | no | stapel_video.live_rooms.DefaultLiveRoomsProvider |
 | DEFAULT_ACCESS_LEVEL | env | axis: default room access — public \| scope_trusted \| restricted. | no | restricted |
 | DEFAULT_ADMIT_REQUIRED | env | axis: whether a fresh room starts with the lobby on. | no | true |
+| MEDIA_BOUNDARY | env | axis: what refuses a person who was removed, or whose call ended, and still holds a valid media token (the media server accepts it until it expires). `proxy`: the reverse proxy asks `GET /video/api/v1/media/admission` before each connection, and the media server's signalling port must not be reachable around it. `webhook`: they are removed after the join is reported. `accepted_none`: nothing does, on purpose. Empty: undeclared, `stapel_video.W011`. Any other value is `stapel_video.E012`. | no | (empty) |
+| MEDIA_ADMISSION_RESOLVER | env | dotted path to `(grant: MediaGrant) -> bool \| None` — may this token's holder connect now. `True` lets in, `False` refuses, anything else or an exception is "no verdict" (503). Must be a plain (not async) function (`stapel_video.E013`). The default reads this module's own calls and rooms. | no | stapel_video.admission.admitted_by_rows |
 | LIVEKIT_URL | env | LiveKit server URL **this process** reaches the media server on (twirp admin calls). On a host-networked deployment this is not an address a browser can resolve — see LIVEKIT_CLIENT_URL. | no | (empty) |
 | LIVEKIT_CLIENT_URL | env | LiveKit signalling URL handed to the **browser**, resolved per REQUEST (0.11.2) in three forms: an absolute URL (`wss://example.com/rtc`), a path (`/rtc` = the requesting host, `wss`/`ws` by request security), or a `{host: url}` mapping with a `default` (settings only — an env var is a string). One image serving two brand hosts had one global value and sent the second brand's browsers across its own cookie/CSP/TLS boundary. Empty falls back to LIVEKIT_URL; `stapel_video.W007` warns about that fallback, a mapping with no `default`, and a mapped value no browser can open. | no | (empty) |
 | LIVEKIT_API_KEY | vault | LiveKit API key (default provider). | no | (empty) |

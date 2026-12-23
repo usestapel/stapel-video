@@ -19,10 +19,20 @@ from __future__ import annotations
 
 from .base import (
     METADATA_SCOPE_KEY,
+    METADATA_USER_ID,
+    InvalidMediaToken,
+    MediaGrant,
     VideoProvider,
     VideoProviderError,
+    identity_belongs_to,
     split_identity,
+    stated_user,
 )
+
+#: ``ParticipantInfo.Kind`` by number, as the protobuf webhook carries it.
+_KINDS = {0: "standard", 1: "ingress", 2: "egress", 3: "sip", 4: "agent"}
+#: Clock difference tolerated on a token's validity period; the LiveKit SDK's own.
+_TOKEN_LEEWAY_SECONDS = 60
 
 
 def _require_sdk():
@@ -142,11 +152,8 @@ class LiveKitProvider(VideoProvider):
         # ListParticipants, which is exactly the echo the presence writer
         # needs. Written only when there is one, so an unscoped grant produces
         # no key at all and the reader sees None rather than "".
-        metadata = {"avatar": user_avatar or ""}
-        if scope_key:
-            metadata[METADATA_SCOPE_KEY] = str(scope_key)
-        token = token.with_metadata(json.dumps(metadata))
-        return token.to_jwt()
+        metadata = _grant_metadata(user_id, user_avatar, scope_key)
+        return token.with_metadata(json.dumps(metadata)).to_jwt()
 
     # ── 1:1 calls ──────────────────────────────────────────────────────
 
@@ -248,9 +255,7 @@ class LiveKitProvider(VideoProvider):
         # Same metadata contract as mint_join_token — always written, so every
         # client parses one shape, and so the scope_key echo the presence
         # writer depends on is present on a call connection too.
-        metadata = {"avatar": user_avatar or ""}
-        if scope_key:
-            metadata[METADATA_SCOPE_KEY] = str(scope_key)
+        metadata = _grant_metadata(user_id, user_avatar, scope_key)
         return token.with_metadata(json.dumps(metadata)).to_jwt()
 
     def client_url(self) -> str:
@@ -683,6 +688,54 @@ class LiveKitProvider(VideoProvider):
         }
 
 
+    def read_token(self, token: str) -> MediaGrant:
+        """The signed claims, read with the key and algorithm LiveKit uses.
+
+        Decoded here because the SDK's verifier drops the ``kind`` claim. A token
+        the media server refreshed is signed with the same key and carries the
+        participant's current metadata, so it reads the same.
+        """
+        import jwt
+
+        conf = self._conf()
+        key, secret = conf.LIVEKIT_API_KEY, conf.LIVEKIT_API_SECRET
+        if not key or not secret:
+            raise VideoProviderError("LIVEKIT_API_KEY / LIVEKIT_API_SECRET are not set")
+        try:
+            claims = jwt.decode(
+                token, secret, algorithms=["HS256"], issuer=key,
+                leeway=_TOKEN_LEEWAY_SECONDS, options={"require": ["exp", "iss"]},
+            )
+        except jwt.PyJWTError as exc:
+            raise InvalidMediaToken(type(exc).__name__) from exc
+        grants, identity = claims.get("video"), claims.get("sub")
+        if (
+            not isinstance(grants, dict)
+            or grants.get("roomJoin") is not True
+            or not isinstance(grants.get("room"), str) or not grants["room"]
+            or not isinstance(identity, str) or not identity
+        ):
+            raise InvalidMediaToken("not a grant to join one room")
+        kind = str(claims.get("kind") or "standard").lower()
+        if kind == "standard":
+            kind = _kind_by_permission(grants) or kind
+        return MediaGrant(
+            room=grants["room"],
+            identity=identity,
+            user_id=stated_user(
+                identity, _parse_metadata(claims.get("metadata")).get(METADATA_USER_ID)
+            ),
+            kind=kind,
+        )
+
+
+def _grant_metadata(user_id, user_avatar, scope_key) -> dict:
+    metadata = {"avatar": user_avatar or "", METADATA_USER_ID: str(user_id)}
+    if scope_key:
+        metadata[METADATA_SCOPE_KEY] = str(scope_key)
+    return metadata
+
+
 def _mine(participants, user_id) -> list:
     """The listed participants that are live connections of ``user_id``.
 
@@ -693,13 +746,9 @@ def _mine(participants, user_id) -> list:
     equality arm covers identities minted before the ``{user_id}_{suffix}``
     convention existed.
     """
-    user_id = str(user_id)
-    prefix = f"{user_id}_"
     return [
-        p
-        for p in participants
-        if (identity := (p.get("identity") or ""))
-        and (identity == user_id or identity.startswith(prefix))
+        p for p in participants
+        if p.get("identity") and identity_belongs_to(p["identity"], user_id)
     ]
 
 
@@ -755,9 +804,18 @@ def _participant_dict(participant) -> dict | None:
     if not identity:
         return None
     identity = str(identity)
-    user_id, connection_id = split_identity(identity)
+    stated = stated_user(
+        identity, _parse_metadata(_field(participant, "metadata")).get(METADATA_USER_ID)
+    )
+    if stated:
+        grant = MediaGrant(room="", identity=identity, user_id=stated)
+        user_id, connection_id = stated, grant.connection_id
+    else:
+        user_id, connection_id = split_identity(identity)
     return {
         "identity": identity,
+        "stated_user_id": stated,
+        "kind": _kind(participant),
         "user_id": user_id,
         "connection_id": connection_id,
         "name": str(_field(participant, "name") or ""),
@@ -776,22 +834,47 @@ def _scope_key(participant) -> str | None:
     exception: this runs inside webhook ingest, and a host that writes its own
     non-JSON metadata must lose the scope on that connection, not the event.
     """
+    value = _parse_metadata(_field(participant, "metadata")).get(METADATA_SCOPE_KEY)
+    return str(value) if value else None
+
+
+def _parse_metadata(raw) -> dict:
+    """A metadata blob as a dict; ``{}`` for anything that is not one."""
     import json
 
-    raw = _field(participant, "metadata")
-    if not raw:
-        return None
-    if isinstance(raw, dict):
-        parsed = raw
-    else:
+    if isinstance(raw, str):
         try:
-            parsed = json.loads(raw)
-        except (ValueError, TypeError):
-            return None
-    if not isinstance(parsed, dict):
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _kind(participant) -> str | None:
+    """What sort of participant this is, or None when the SDK does not say.
+
+    Protobuf carries a number; twirp JSON carries the name and omits the zero
+    value, which is ``standard``.
+    """
+    if isinstance(participant, dict):
+        value = participant.get("kind", 0)
+    else:
+        value = getattr(participant, "kind", None)
+    if value is None:
         return None
-    value = parsed.get(METADATA_SCOPE_KEY)
-    return str(value) if value else None
+    kind = value.lower() if isinstance(value, str) else _KINDS.get(value, "other")
+    if kind == "standard":
+        return _kind_by_permission(_field(participant, "permission")) or kind
+    return kind
+
+
+def _kind_by_permission(grants) -> str | None:
+    """The kind a recorder's or an agent's grant implies, whatever it is called."""
+    if _field(grants, "recorder") is True:
+        return "egress"
+    if _field(grants, "agent") is True:
+        return "agent"
+    return None
 
 
 def _timedelta_seconds(seconds):

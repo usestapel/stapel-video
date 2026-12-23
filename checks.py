@@ -290,7 +290,8 @@ def check_authorization_callables(app_configs, **kwargs):
 
     Only a literal ``True`` authorizes (:mod:`stapel_video.strict`), so an
     ``async def``, a class or a generator function refuses everybody. Covers
-    ``CALL_AUTHORIZER``, ``USAGE_AUTHORIZER`` (whose import is E011's) and the
+    ``CALL_AUTHORIZER``, ``MEDIA_ADMISSION_RESOLVER`` (which would never reach a
+    verdict instead), ``USAGE_AUTHORIZER`` (whose import is E011's) and the
     ``is_member`` and ``resolve`` methods of ``SCOPE_PROVIDER`` (E003/E004 cover
     the provider itself).
 
@@ -300,11 +301,12 @@ def check_authorization_callables(app_configs, **kwargs):
     from .strict import why_never_true
 
     problems = []
-    try:
-        reason = why_never_true(video_settings.CALL_AUTHORIZER)
-    except Exception as exc:
-        reason = f"could not be imported: {exc}"
-    problems.append(("STAPEL_VIDEO['CALL_AUTHORIZER']", reason))
+    for key in ("CALL_AUTHORIZER", "MEDIA_ADMISSION_RESOLVER"):
+        try:
+            reason = why_never_true(getattr(video_settings, key))
+        except Exception as exc:
+            reason = f"could not be imported: {exc}"
+        problems.append((f"STAPEL_VIDEO['{key}']", reason))
     try:
         authorizer = video_settings.USAGE_AUTHORIZER
     except Exception:
@@ -324,13 +326,64 @@ def check_authorization_callables(app_configs, **kwargs):
     return [
         checks.Error(
             f"{where} {reason}. Its answer decides access and only a plain "
-            "value counts, so it would refuse everybody.",
+            "value counts, so nobody would get in.",
             hint="Point it at a plain (not async) function that returns a bool "
             "(for resolve, a string).",
             id="stapel_video.E013",
         )
         for where, reason in problems
         if reason
+    ]
+
+
+@checks.register(checks.Tags.compatibility)
+def check_media_boundary(app_configs, **kwargs):
+    """W011: an issued media token outlives a removal, and nothing here says so.
+
+    The media server accepts a token until it expires, also after the participant
+    was removed or the room deleted. ``MEDIA_BOUNDARY`` declares what refuses it.
+    W011 while it is undeclared, E012 for a value that is none of the four, and
+    the information I001 for ``accepted_none``, so the choice stays visible.
+
+    What it cannot see: whether the proxy really asks, and whether the media
+    server's signalling port can be reached around it.
+    """
+    from .admission import MEDIA_BOUNDARIES
+    from .conf import video_settings
+
+    boundary = video_settings.MEDIA_BOUNDARY
+    if boundary not in MEDIA_BOUNDARIES:
+        return [
+            checks.Error(
+                f"STAPEL_VIDEO['MEDIA_BOUNDARY'] is {boundary!r}, not one of "
+                f"{list(MEDIA_BOUNDARIES)}.",
+                id="stapel_video.E012",
+            )
+        ]
+    gap = (
+        "a person who was removed from a room, or whose call ended, can connect "
+        "again with the media token they already hold, until it expires."
+    )
+    if boundary == "accepted_none":
+        return [
+            checks.Info(
+                f"STAPEL_VIDEO['MEDIA_BOUNDARY'] accepts that {gap}",
+                id="stapel_video.I001",
+            )
+        ]
+    if boundary:
+        return []
+    return [
+        checks.Warning(
+            f"STAPEL_VIDEO['MEDIA_BOUNDARY'] is not set: {gap}",
+            hint=(
+                "Have the reverse proxy ask GET /video/api/v1/media/admission "
+                "and set 'proxy'; or 'webhook' to remove them after they join; "
+                "or 'accepted_none' to state that this is accepted. See "
+                "MODULE.md, Media boundary."
+            ),
+            id="stapel_video.W011",
+        )
     ]
 
 
