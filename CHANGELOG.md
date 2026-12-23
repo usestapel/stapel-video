@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.15.0] — 2026-12-23
 
 Minor. 1:1 call signalling: repeats, simultaneous calls, several devices and
 dropped connections. Migrations, both reversible and safe while the previous
@@ -119,8 +119,15 @@ All of these apply at default settings.
   is not withdrawn when the call ends.
 - `call_id` and `expires_at` are sent as notification variables but do not reach
   the device payload until stapel-notifications forwards them.
-- Hanging up does not delete the media room or revoke tokens: a token stays
-  valid for its room name until it expires (`CALL_TOKEN_TTL_SECONDS`).
+- Ending a call or removing a participant does not revoke a media token already
+  issued, and the room is not deleted: the token stays valid at the media server
+  for its room name until it expires (`CALL_TOKEN_TTL_SECONDS` for a call,
+  `JOIN_TOKEN_TTL_SECONDS` for a room). Present in 0.14.2 as well.
+- Host-supplied authorisation callables (`CALL_AUTHORIZER`, `USAGE_AUTHORIZER`
+  and `is_member` of `SCOPE_PROVIDER`) must be plain (non-async) functions that
+  return a literal `bool`: any truthy return value is treated as "allowed", so
+  an async function or a class would count as allowed. A strict check arrives in
+  the next release. Present in 0.14.2 as well.
 - `stapel_video.W010` also fires on a host that uses only rooms, when an older
   stapel-notifications than 0.29.0 is installed alongside. Silence it with
   `SILENCED_SYSTEM_CHECKS = ["stapel_video.W010"]`.
