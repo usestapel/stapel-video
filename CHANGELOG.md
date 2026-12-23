@@ -21,20 +21,49 @@ All of these apply at default settings.
 
 - **Only a literal `True` authorizes.** From `CALL_AUTHORIZER`,
   `USAGE_AUTHORIZER` and `SCOPE_PROVIDER.is_member`, any other value (a
-  coroutine, a class instance, `None`, `1`, `"yes"`) and any exception is a
-  refusal, logged with the setting's name. Truthy values used to allow, and an
-  exception was a 500. A DRF `APIException` still passes through, so a host can
-  answer 503. The default call authorizer reads `exists` from the conversation
-  service the same way.
+  coroutine, a class instance, `None`, `1`, `"yes"`) and any exception is
+  a refusal, logged with the setting's name (an exception from `is_member`: 503,
+  see below). Truthy values used to allow, and an exception was a 500. A DRF
+  `APIException` still passes through, so a host can answer 503. The default call
+  authorizer reads `exists` from the conversation service the same way.
 - **`SCOPE_PROVIDER.resolve` must return a string.** Anything else answers 503
   and creates nothing. `None` still means "no scope" when placing a call.
 - **`POST /calls/{id}/token` from another device of the callee answers 409**
-  `error.409.video_call_state`, when `accept` named a `client_session_id` and the
-  request names a different one. It minted a token, which moved the call. The
+  `error.409.video_call_other_session`, when `accept` named a `client_session_id`
+  and the request names a different one. It minted a token, which moved the call. The
   same session, or none, gets a token as before.
-
+- **The media room is deleted when a call ends**, whoever or whatever ended it.
+  Before: the room lived until its people left, and a remaining party stayed
+  connected; now: the media server disconnects them (`ROOM_DELETED`) after
+  `call.ended` is sent. A deletion that fails does not affect the call; the sweeper
+  repeats it. The first sweep after the upgrade also asks for the rooms of the last
+  day's calls.
+- **`POST /calls/{id}/token` holds the caller to one device too.** Before: any
+  session of the caller got a token; now: 409 `error.409.video_call_other_session`
+  when `POST /calls` named a `client_session_id` and the request names another. A
+  client keeps its id across restarts, or asks without one.
+- **A `SCOPE_PROVIDER.is_member` that raises answers 503** to a join and writes no
+  participant. It is not asked for a room whose lobby is off.
+- **`remove_participant` and `rename_participant` of the LiveKit provider match the
+  user a connection states.** Before: any identity that began with `{user_id}_`,
+  so user `1` took user `1_5` along; now: a connection without a stated user (a
+  token minted before this release) matches only as `{user_id}_{session}` with no
+  underscore in the session, and otherwise is left alone and logged.
+- **A join after leaving asks the room's rules again.** Before: a participant with
+  status `left` was let straight back in; now: they may wait in the lobby, unless
+  another connection of theirs is still in the room. This module never writes
+  `left` itself, so only a host that does is affected.
+- **A lobby decision or a join no longer overwrites a denial** that was stored a
+  moment earlier.
 - **Media tokens state their user** in the metadata, as `stapel_user_id`. The
   connection identity is unchanged.
+
+### Known limits
+
+- After `user.merged`, a media token minted for the absorbed account is refused on a
+  reconnect. The client asks for a new one.
+- Where user ids are free text containing `_`, a token minted by 0.15.0 whose
+  session id contains `_` too may get no verdict (503) until it expires.
 
 ### Added
 
@@ -44,9 +73,20 @@ All of these apply at default settings.
 - `MEDIA_BOUNDARY` (empty): what refuses somebody who still holds a media token
   after a removal or the end of a call: `proxy`, `webhook` or `accepted_none`.
   `stapel_video.W011` while undeclared, `I001` for `accepted_none`, `E012` for an
-  unknown value.
+  unknown value, `W012` when the host has its own rooms and the default resolver.
 - `MEDIA_ADMISSION_RESOLVER`: the rule itself, answering yes, no or no verdict.
   The default reads this module's calls and rooms.
+- `services.remove_participant`: refuse a person for a room and disconnect them.
+  `services.clear_denials` and an admin action on `RoomParticipant` take a mistake
+  back.
+- `WEBHOOK_SILENCE_MINUTES` (10), the `video_webhooks` health check and
+  `manage.py video_webhook_status [--wait SECONDS]`: whether the media server's
+  webhooks arrive and are accepted. Rejected ones are counted.
+- `VideoProvider.delete_room`. Without it media rooms are not deleted.
+- Migrations, all reversible and safe while 0.15.0 is still running:
+  `0007` adds two nullable columns to `video_call`, `0008` creates the one-row
+  table `video_webhookhealth`, `0009` indexes `video_room.provider_room_ref`
+  (`CONCURRENTLY` on PostgreSQL, not atomic; see 0006 below).
 - `VideoProvider.read_token`, and `kind` and `stated_user_id` on the participants
   of `parse_webhook` and `list_participants`.
 - `stapel_video.E013`: an authorisation callable is an async function, a class, a

@@ -305,15 +305,23 @@ def test_two_different_tokens_are_refused(client, room, token, other_user):
 
 def test_a_proxy_that_forwards_no_uri_gets_no_verdict(client, token):
     """Its configuration is broken; nobody's access was judged."""
-    assert _ask(client) == UNKNOWN
     assert _ask(client, authorization=f"Bearer {token}") == UNKNOWN
 
 
-def test_the_callers_own_credentials_do_not_matter(client, token):
-    assert _ask(
-        client, f"/rtc?access_token={token}",
-        HTTP_AUTHORIZATION="Bearer nonsense", HTTP_ACCEPT="application/x-nothing",
-    ) == ALLOW
+def test_a_request_that_presents_nothing_is_refused_without_work(
+    client, db, caplog, django_assert_num_queries
+):
+    with django_assert_num_queries(0):
+        assert _ask(client) == REFUSE
+    assert caplog.records == []
+
+
+def test_a_proxy_that_drops_the_original_authorization_gets_no_verdict(client, token):
+    """The media server would read that header first and this check never saw it."""
+    uri = f"/rtc?access_token={token}"
+    assert _ask(client, uri, HTTP_AUTHORIZATION="Bearer another") == UNKNOWN
+    assert _ask(client, uri, f"Bearer {token}", HTTP_AUTHORIZATION="Bearer x") == ALLOW
+    assert _ask(client, uri, HTTP_ACCEPT="application/x-nothing") == ALLOW
 
 
 # ── What the token has to be ───────────────────────────────────────────────
@@ -413,7 +421,7 @@ def test_a_database_that_cannot_answer_gives_no_verdict(client, token, monkeypat
     def _down(*args, **kwargs):
         raise OperationalError("no connection")
 
-    monkeypatch.setattr("stapel_video.admission._call_verdict", _down)
+    monkeypatch.setattr("stapel_video.admission._entitled", _down)
     assert _present(client, token) == UNKNOWN
 
 
@@ -464,3 +472,123 @@ def test_a_resolver_that_can_never_answer_is_an_error(settings, resolver):
     (message,) = checks.check_authorization_callables(None)
     assert message.id == "stapel_video.E013"
     assert "MEDIA_ADMISSION_RESOLVER" in message.msg
+
+
+@pytest.mark.parametrize("boundary, own_rooms, expected", [
+    ("webhook", True, ["stapel_video.W012"]),
+    ("proxy", True, ["stapel_video.W012"]),
+    ("", True, ["stapel_video.W011"]),
+    ("webhook", False, []),
+])
+def test_a_host_with_its_own_rooms_needs_its_own_resolver(
+    settings, boundary, own_rooms, expected
+):
+    extra = {"LIVE_ROOMS_PROVIDER": "stapel_video.tests.fakeliverooms.HostRoomsProvider"}
+    _configure(settings, MEDIA_BOUNDARY=boundary, **(extra if own_rooms else {}))
+    assert [m.id for m in checks.check_media_boundary(None)] == expected
+    _configure(
+        settings, MEDIA_BOUNDARY=boundary, MEDIA_ADMISSION_RESOLVER=lambda grant: True,
+        **extra,
+    )
+    assert "stapel_video.W012" not in [m.id for m in checks.check_media_boundary(None)]
+
+
+# ── The answer is quiet, and never repeats the token ───────────────────────
+
+
+def _everything_logged(caplog):
+    import logging
+
+    text = [logging.Formatter().format(record) for record in caplog.records]
+    return "\n".join(text + [repr(vars(record)) for record in caplog.records])
+
+
+def _unreadable(token):
+    raise RuntimeError(f"cannot read {token}")
+
+
+@pytest.mark.parametrize("broken", ["resolver", "reader", "no uri", "authorization"])
+def test_no_verdict_is_neither_mailed_nor_logged_with_the_token(
+    client, settings, token, caplog, mailoutbox, monkeypatch, broken
+):
+    import logging
+
+    from django.utils.log import AdminEmailHandler
+
+    settings.DEBUG = False
+    settings.ADMINS = ["ops@example.com"]
+    uri, headers = f"/rtc?access_token={token}", {}
+    if broken == "resolver":
+        _configure(settings, MEDIA_ADMISSION_RESOLVER=_raises)
+    elif broken == "reader":
+        monkeypatch.setattr(LiveKitProvider, "read_token", lambda self, t: _unreadable(t))
+    elif broken == "no uri":
+        uri, headers = None, {"authorization": f"Bearer {token}"}
+    else:
+        headers = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+    handlers = [(logging.getLogger(name), AdminEmailHandler())
+                for name in ("django.request", "stapel_video")]
+    for logger, handler in handlers:
+        logger.addHandler(handler)
+    try:
+        assert _ask(client, uri, **headers) == UNKNOWN
+        assert _ask(client, uri, **headers) == UNKNOWN
+    finally:
+        for logger, handler in handlers:
+            logger.removeHandler(handler)
+    mine = [r for r in caplog.records if r.name.startswith("stapel_video")]
+    assert len(mine) == 1  # said once, not once per attempt
+    assert [r for r in caplog.records if r.name.startswith("django")] == []
+    signature = token.rpartition(".")[2]
+    assert signature not in _everything_logged(caplog)
+    assert all(signature not in mail.body for mail in mailoutbox)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_dead_database_is_503_under_atomic_requests(client, settings, monkeypatch):
+    from django.db import OperationalError, connection
+
+    def _down(*args, **kwargs):
+        raise OperationalError("no connection")
+
+    monkeypatch.setitem(connection.settings_dict, "ATOMIC_REQUESTS", True)
+    monkeypatch.setattr(connection, "set_autocommit", _down)
+    monkeypatch.setattr("stapel_video.admission._entitled", _down)
+    client.raise_request_exception = False
+    assert _present(client, _sign()) == UNKNOWN
+
+
+# ── A token that does not state its user, and ids that begin alike ─────────
+
+
+@pytest.fixture
+def named_users(monkeypatch, django_user_model):
+    """A user model whose keys are free text, so ``1_5`` can be somebody."""
+    from django.db import models
+
+    monkeypatch.setattr(django_user_model._meta, "pk", models.CharField(max_length=64))
+
+
+@pytest.mark.parametrize("identity, known, verdict", [
+    ("1_5_tab", {"1": True, "1_5": True}, True),
+    ("1_5_tab", {"1": True, "1_5": False}, False),
+    ("1_5_tab", {"1": False, "1_5": True}, False),
+    ("1_5_tab", {"1": True}, None),
+    ("1_5_tab", {"1": False}, False),
+    ("1_5_tab", {}, False),
+    ("1_5_tab", {"1_5": True}, True),
+    ("1_tab", {"1": True}, True),
+])
+def test_one_id_does_not_vouch_for_a_longer_one(named_users, identity, known, verdict):
+    from stapel_video.admission import _all_entitled
+
+    assert _all_entitled(MediaGrant("r", identity), known) is verdict
+    # Stated, there is nothing to guess.
+    assert _all_entitled(MediaGrant("r", identity, "1"), {"1": True}) is True
+
+
+def test_a_key_that_cannot_contain_the_separator_is_never_ambiguous():
+    """The bundled user keys (numbers, UUIDs): a session id may contain one."""
+    from stapel_video.admission import _all_entitled
+
+    assert _all_entitled(MediaGrant("r", "1_5_tab"), {1: True}) is True

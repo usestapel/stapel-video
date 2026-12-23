@@ -508,6 +508,12 @@
       "intent": "The host's yes, as one operation: flips a waiting participant to admitted, mints that guest's join token and pushes lobby.admitted to the room group. A custom host console or moderation bot calls this instead of writing RoomParticipant.status itself — a bare status write admits nobody, because no token is issued and the waiting client is never told."
     },
     {
+      "name": "clear_denials",
+      "kind": "gate_function",
+      "path": "stapel_video.services.clear_denials",
+      "intent": "Take back mistaken removals or denials in a RoomParticipant queryset; the room's rules decide the next join. The admin action uses it."
+    },
+    {
       "name": "create_room",
       "kind": "factory",
       "path": "stapel_video.services.create_room",
@@ -553,6 +559,15 @@
       "kind": "factory",
       "path": "stapel_video.services.participants_queryset",
       "intent": "The base roster queryset (participants + their users, unfiltered) the shipped anchor-paginated listing is built on — start from it when mounting a roster view of your own so a page stays one query instead of one per participant. It applies no host or scope check: whoever mounts it owns the access decision."
+    },
+    {
+      "name": "remove_participant",
+      "kind": "gate_function",
+      "path": "stapel_video.services.remove_participant",
+      "intent": "Remove a person from a room: stores the refusal (denied; a join does not undo it), then disconnects all their connections. The provider's own remove_participant only disconnects, and the media boundary keeps letting them in. The caller decides who may. Safe to repeat.",
+      "instead_of": [
+        "stapel_video.providers.VideoProvider.remove_participant"
+      ]
     },
     {
       "name": "start_egress",

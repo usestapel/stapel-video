@@ -432,3 +432,26 @@ def test_probe_reachable_never_raises(livekit_provider, monkeypatch):
     monkeypatch.setattr(livekit_provider._fake_requests, "post", _boom)
     # A health probe that can itself throw is not a probe.
     assert livekit_provider.probe_reachable() is False
+
+
+def _told_apart(livekit_provider, user_id, *rows):
+    from stapel_video.providers.livekit import _mine
+
+    return [p["identity"] for p in _mine(list(rows), user_id)]
+
+
+def test_a_neighbour_whose_id_begins_the_same_is_never_touched(livekit_provider):
+    stated = [
+        {"identity": "1_a", "metadata": '{"stapel_user_id": "1"}'},
+        {"identity": "1_5_b", "metadata": '{"stapel_user_id": "1_5"}'},
+    ]
+    assert _told_apart(livekit_provider, "1", *stated) == ["1_a"]
+    assert _told_apart(livekit_provider, "1_5", *stated) == ["1_5_b"]
+    unstated = [{"identity": "1_a"}, {"identity": "1_5_b"}, {"identity": "1"}]
+    assert _told_apart(livekit_provider, "1", *unstated) == ["1_a", "1"]
+    assert _told_apart(livekit_provider, "1_5", *unstated) == ["1_5_b"]
+
+
+def test_a_connection_that_may_be_theirs_is_named_in_the_log(livekit_provider, caplog):
+    assert _told_apart(livekit_provider, "1", {"identity": "1_5_b"}) == []
+    assert "1_5_b" in caplog.text

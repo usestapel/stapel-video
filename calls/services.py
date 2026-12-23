@@ -36,6 +36,7 @@ from django.utils import timezone
 from ..providers import VideoProviderError, get_video_provider
 from ..scope import resolve_scope_key
 from ..strict import allows
+from ..webhook_health import record_grant
 from .models import (
     LIVE_STATES,
     Call,
@@ -81,6 +82,10 @@ class InvalidCallState(Exception):
     def __init__(self, state):
         self.state = state
         super().__init__(f"call is {state}")
+
+
+class CallHeldElsewhere(InvalidCallState):
+    """The call is live, on another ``client_session_id`` of the same person."""
 
 
 class CallNotAccepted(InvalidCallState):
@@ -204,6 +209,7 @@ def create_call(
                 media=media or CallMedia.VIDEO,
                 state=CallState.RINGING,
                 client_call_id=client_call_id,
+                caller_session=_session_key(client_session_id),
             )
     except (CallBusy, IntegrityError) as exc:
         # A concurrent request with the same key placed the call first; or the
@@ -285,6 +291,9 @@ def _replay_create(
     because there is no room left to enter. A key that comes back asking for
     somebody else, another thread or other media is refused: answering it with
     the first call would connect the caller to a person they did not name.
+
+    Only the client that placed the call knows its key, so a repeat that names
+    another session takes the caller's side of a live call over.
     """
     if (
         not _is_callee(call, callee_id)
@@ -292,6 +301,11 @@ def _replay_create(
         or call.media != (media or CallMedia.VIDEO)
     ):
         raise CallKeyReused(f"this client_call_id belongs to call {call.pk}")
+    session = _session_key(client_session_id)
+    if session and session != call.caller_session:
+        Call.objects.filter(pk=call.pk, state__in=LIVE_STATES).update(
+            caller_session=session
+        )
     return _connect_caller(_settle_on_read(call), caller, client_session_id, request)
 
 
@@ -458,10 +472,9 @@ def _yield_to_glare(call: Call) -> bool:
 def _provision_room(call: Call) -> None:
     """Ask the provider for a room capped at two.
 
-    The cap is the SECOND lock, and the reason it is worth a round trip: the
-    grant already names one room, but a grant is a signed string that can be
-    copied, and a media server that refuses a third connection cannot be
-    talked out of it. A provider that does not implement the method is
+    The cap is the SECOND lock while the call runs: the grant names one room but
+    can be copied, and the media server refuses a third connection. A room that a
+    late join re-creates has no cap. A provider that does not implement the method is
     tolerated — media rooms are typically lazy and the grant is still a gate —
     but it is said out loud once, because "the cap is not in force" is not
     something to discover from a screenshot with three faces on it.
@@ -533,9 +546,11 @@ def _grant(
 ) -> tuple[str, str]:
     """This party's ``(token, url)``, or :class:`CallProviderUnavailable`."""
     try:
-        return _mint(call, user, client_session_id), _client_url(request)
+        token = _mint(call, user, client_session_id)
     except (VideoProviderError, ImportError) as exc:
         raise CallProviderUnavailable(str(exc)) from exc
+    record_grant()
+    return token, _client_url(request)
 
 
 def mint_token_for(
@@ -555,21 +570,19 @@ def mint_token_for(
     callee of an accepted call this is also the way back in when the response
     to ``accept`` was lost.
 
-    A callee who names a different session than the one that answered is refused:
-    another device does not take the call over. Naming none is allowed, and so is
-    any session when ``accept`` named none.
+    A party who names a different session than the one that placed or answered the
+    call is refused with :class:`CallHeldElsewhere`: another device does not take
+    the call over. Naming none is allowed, and so is any session when the call or
+    ``accept`` named none.
     """
     if not call.is_live:
         raise InvalidCallState(call.state)
     if call.state == CallState.RINGING and str(call.callee_id) == str(user.pk):
         raise CallNotAccepted(call.state)
-    if (
-        client_session_id
-        and call.answered_session
-        and str(call.callee_id) == str(user.pk)
-        and call.answered_session != _session_key(client_session_id)
-    ):
-        raise InvalidCallState(call.state)
+    is_callee = str(call.callee_id) == str(user.pk)
+    bound_to = call.answered_session if is_callee else call.caller_session
+    if client_session_id and bound_to and bound_to != _session_key(client_session_id):
+        raise CallHeldElsewhere(call.state)
     return _grant(call, user, client_session_id, request)
 
 
@@ -1000,7 +1013,7 @@ def _announce_ended(call: Call) -> None:
     Both, because a ringing overlay has to close on the callee's screen when
     the caller gives up, and a call panel has to close on the caller's when
     the callee hangs up. One frame type, two recipients, no branching in the
-    client.
+    client. The media room is deleted after both have been sent.
     """
     payload = {
         "call_id": str(call.id),
@@ -1011,9 +1024,11 @@ def _announce_ended(call: Call) -> None:
     for user_id in (call.caller_id, call.callee_id):
         _safe(notify_user, user_id, SIGNAL_ENDED, payload)
 
+    from .media_room import close_after_commit
     from .thread import post_call_line
 
     _safe(post_call_line, call)
+    close_after_commit(call)
 
 
 def _notify_missed(call: Call) -> None:
@@ -1043,6 +1058,7 @@ __all__ = [
     "CallNotAccepted",
     "CallNotAllowed",
     "CallProviderUnavailable",
+    "CallHeldElsewhere",
     "InvalidCallState",
     "InvalidCallee",
     "accept_call",

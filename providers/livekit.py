@@ -17,6 +17,8 @@ lifecycle via the ``video.egress_ended`` comm emit.
 """
 from __future__ import annotations
 
+import logging
+
 from .base import (
     METADATA_SCOPE_KEY,
     METADATA_USER_ID,
@@ -28,6 +30,8 @@ from .base import (
     split_identity,
     stated_user,
 )
+
+logger = logging.getLogger(__name__)
 
 #: ``ParticipantInfo.Kind`` by number, as the protobuf webhook carries it.
 _KINDS = {0: "standard", 1: "ingress", 2: "egress", 3: "sip", 4: "agent"}
@@ -168,9 +172,8 @@ class LiveKitProvider(VideoProvider):
         """``RoomService/CreateRoom`` with the two-seat cap.
 
         The one place this class provisions a room instead of letting LiveKit
-        materialize it lazily, because lazy creation cannot carry options and
-        the cap is the option that matters: ``max_participants=2`` is what
-        makes a leaked token unable to add a third tile.
+        materialize it lazily, because lazy creation cannot carry options. The cap
+        lasts as long as this room: one that a join re-creates has none.
 
         Creating a room that already exists is not an error to LiveKit (it
         answers with the existing room), so this is safe to call on a retry.
@@ -199,6 +202,23 @@ class LiveKitProvider(VideoProvider):
                 f"create room failed: {resp.status_code} {resp.text[:300]}"
             )
         return provider_room_ref
+
+    def delete_room(self, provider_room_ref: str) -> None:
+        """``RoomService/DeleteRoom``; a room that is not there is a success."""
+        requests = _require_requests()
+        try:
+            resp = requests.post(
+                f"{self._http_url()}/twirp/livekit.RoomService/DeleteRoom",
+                json={"room": provider_room_ref},
+                headers=self._room_create_headers(provider_room_ref),
+                timeout=3,
+            )
+        except requests.RequestException as exc:
+            raise VideoProviderError(f"delete room transport error: {exc}") from exc
+        if resp.status_code not in (200, 404):
+            raise VideoProviderError(
+                f"delete room failed: {resp.status_code} {resp.text[:300]}"
+            )
 
     def mint_call_token(
         self,
@@ -298,7 +318,7 @@ class LiveKitProvider(VideoProvider):
         return resolve_client_url(configured, request)
 
     def _room_create_headers(self, provider_room_ref: str) -> dict:
-        """Auth for ``CreateRoom``, which is gated on ``room_create``.
+        """Auth for ``CreateRoom`` and ``DeleteRoom``, gated on ``room_create``.
 
         Separate from :meth:`_room_admin_headers` because the grants are
         different: ``room_admin`` addresses an existing room, ``room_create``
@@ -329,13 +349,10 @@ class LiveKitProvider(VideoProvider):
         ``UpdateParticipant`` each. Every LiveKit client in the room gets a
         ``ParticipantNameChanged`` event and re-renders, with no rejoin.
 
-        Matching is :func:`_mine` — the ``{user_id}_`` PREFIX, separator
-        included — so both identity forms this class mints (the deterministic
-        ``{user_id}_{client_session_id}`` and the random-suffix fallback) are
-        found, one person on a laptop and a phone moves as two connections,
-        and one user id can never match another's. Bare
-        ``startswith(user_id)`` would be a correctness bug the day ids stop
-        being fixed-width UUIDs.
+        Matching is :func:`_mine`, so both identity forms this class mints (the
+        deterministic ``{user_id}_{client_session_id}`` and the random-suffix
+        fallback) are found, one person on a laptop and a phone moves as two
+        connections, and one user id never matches another's.
 
         The participant's metadata is passed through untouched. LiveKit's
         UpdateParticipant overwrites metadata with whatever the request
@@ -739,17 +756,30 @@ def _grant_metadata(user_id, user_avatar, scope_key) -> dict:
 def _mine(participants, user_id) -> list:
     """The listed participants that are live connections of ``user_id``.
 
-    One matcher for every per-connection operation (rename, remove), because
-    they must agree: a rename that finds a connection a kick does not is a
-    defect waiting for the day the two are read side by side. The separator is
-    part of the prefix so ``user 1`` never matches ``user 12``; the bare
-    equality arm covers identities minted before the ``{user_id}_{suffix}``
-    convention existed.
+    One matcher for every per-connection operation (rename, remove). The user a
+    connection's token stated decides. A connection that states none (its token is
+    older than that, or was not minted here) is ``{user_id}_{session}``, compared
+    whole up to the last separator, or the bare id. Never by prefix: user ``1``
+    must not take user ``1_5`` along. Where the session id itself contains the
+    separator that is not enough to tell; the connection is left alone and named
+    in the log.
     """
-    return [
-        p for p in participants
-        if p.get("identity") and identity_belongs_to(p["identity"], user_id)
-    ]
+    user_id, mine = str(user_id), []
+    for row in participants:
+        identity = str(row.get("identity") or "")
+        if not identity_belongs_to(identity, user_id):
+            continue
+        stated = stated_user(
+            identity, _parse_metadata(row.get("metadata")).get(METADATA_USER_ID)
+        )
+        if user_id in (stated or identity, stated or identity.rpartition("_")[0]):
+            mine.append(row)
+        elif stated is None:
+            logger.warning(
+                "video: connection %s may be user %s's and does not say; left alone",
+                identity, user_id,
+            )
+    return mine
 
 
 def _field(source, *names):

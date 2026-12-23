@@ -202,6 +202,10 @@ class Call(models.Model):
     #: call that is already answered. NULL when the client sent none.
     answered_session = models.CharField(max_length=255, null=True, blank=True)
 
+    #: The ``client_session_id`` that placed the call: the caller's side of
+    #: ``answered_session``. NULL when the client sent none.
+    caller_session = models.CharField(max_length=255, null=True, blank=True)
+
     #: The start of the open reconnect window: when the media room was last
     #: reported short of a party. NULL while both are there. The call ends
     #: when ``CALL_RECONNECT_GRACE_SECONDS`` pass and the room is still short.
@@ -210,6 +214,10 @@ class Call(models.Model):
     #: ``remote_left`` when the media server reported the departure,
     #: ``reconciled`` when the sweeper noticed it.
     peer_left_reason = models.CharField(max_length=16, null=True, blank=True)
+
+    #: When the media room of a finished call was deleted. NULL on a finished
+    #: call means it was not yet, and the call sweep tries again.
+    media_closed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         app_label = "video"

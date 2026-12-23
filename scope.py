@@ -88,9 +88,16 @@ def get_scope_provider() -> ScopeProvider:
 
 
 def is_scope_member(request, scope_key: str) -> bool:
-    """Did the provider answer ``is_member`` with a literal ``True``?"""
+    """Did the provider answer ``is_member`` with a literal ``True``?
+
+    An exception is "could not find out" and answers 503, so that the join leaves
+    no row behind.
+    """
+    from stapel_core.django.api.permissions import MandateUnavailable
+
     return allows(
-        "SCOPE_PROVIDER.is_member", get_scope_provider().is_member, request, scope_key
+        "SCOPE_PROVIDER.is_member", get_scope_provider().is_member, request, scope_key,
+        or_raise=MandateUnavailable,
     )
 
 

@@ -1,6 +1,6 @@
 """The reconciler — what happens to a call nobody reports on.
 
-Four failures, one loop, and each of them is silent without it:
+Five failures, one loop, and each of them is silent without it:
 
 * **A ring nobody answers.** Somebody has to decide the 45 seconds are up.
   Reading a ringing call already transitions it (``services._expire_if_overdue``),
@@ -19,6 +19,11 @@ Four failures, one loop, and each of them is silent without it:
   it, still short once it has passed ends the call as of the departure.
 * **A call nobody hangs up.** Two phones face down on two tables. The media
   server's own empty timeout never fires, because the room is not empty.
+* **A finished call whose media room is still there.** Deleting it failed when
+  the call ended (:mod:`stapel_video.calls.media_room`).
+
+It also logs when the media server's webhooks have stopped arriving
+(:mod:`stapel_video.webhook_health`).
 
 The reconcile arm reads the provider's live roster — the same
 ``list_participants`` the presence sweeper uses, and on the same seam, so a
@@ -33,6 +38,8 @@ from datetime import timedelta
 from django.utils import timezone
 
 from ..providers import VideoProviderError, get_video_provider
+from ..webhook_health import log_silence
+from .media_room import sweep_media_rooms
 from .models import Call, CallEndReason, CallState
 from .services import (
     _close_departed,
@@ -45,7 +52,8 @@ logger = logging.getLogger(__name__)
 
 
 def sweep_calls(*, now=None) -> dict:
-    """One pass. Returns ``{"expired", "reconciled", "capped", "checked"}``.
+    """One pass. Returns ``{"expired", "reconciled", "capped", "checked",
+    "rooms_deleted"}``.
 
     Counters, not a boolean, because this is the loop an operator reads to
     tell "nothing needed doing" from "nothing is running": a sweeper that has
@@ -102,8 +110,10 @@ def sweep_calls(*, now=None) -> dict:
         "capped": capped,
         "reconciled": reconciled,
         "checked": checked,
+        "rooms_deleted": sweep_media_rooms(now),
     }
-    if expired or capped or reconciled:
+    log_silence()
+    if expired or capped or reconciled or result["rooms_deleted"]:
         logger.info("video call sweep: %s", result)
     return result
 

@@ -448,6 +448,17 @@
     "verdict_for_request": {
       "kind": "gate_function",
       "intent": "The same for the URI and Authorization header a proxy forwards. Finds the one token the media server would read and refuses an ambiguous request; do not parse the query yourself."
+    },
+    "remove_participant": {
+      "kind": "gate_function",
+      "intent": "Remove a person from a room: stores the refusal (denied; a join does not undo it), then disconnects all their connections. The provider's own remove_participant only disconnects, and the media boundary keeps letting them in. The caller decides who may. Safe to repeat.",
+      "instead_of": [
+        "stapel_video.providers.VideoProvider.remove_participant"
+      ]
+    },
+    "clear_denials": {
+      "kind": "gate_function",
+      "intent": "Take back mistaken removals or denials in a RoomParticipant queryset; the room's rules decide the next join. The admin action uses it."
     }
   }
 }

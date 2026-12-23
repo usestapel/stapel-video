@@ -89,6 +89,8 @@ class FakeProvider(VideoProvider):
     #: Every ``ensure_call_room`` call, as (room_ref, max_participants,
     #: empty_timeout_seconds).
     call_rooms: list = []
+    #: Every room ``delete_room`` was asked to delete.
+    deletions: list = []
     #: What ``client_url`` answers.
     client_url_value: str = "wss://fake.example/rtc"
     #: room_ref -> metadata dict, for the metadata pair.
@@ -144,6 +146,10 @@ class FakeProvider(VideoProvider):
             (provider_room_ref, max_participants, empty_timeout_seconds)
         )
         return provider_room_ref
+
+    def delete_room(self, provider_room_ref) -> None:
+        FakeProvider.deletions.append(provider_room_ref)
+        FakeProvider.live.pop(provider_room_ref, None)
 
     def mint_call_token(
         self,

@@ -144,3 +144,65 @@ def test_the_livekit_shape_of_a_participant():
     # The twirp JSON of the same message names the enum, or omits its zero.
     assert _participant_dict({"identity": "7_tab"})["kind"] == "standard"
     assert _participant_dict({"identity": "7_tab", "kind": "SIP"})["kind"] == "sip"
+
+
+# ── Rooms this module does not know ────────────────────────────────────────
+
+
+def test_a_room_nobody_here_knows_is_left_alone(client, settings, denied, caplog):
+    """A host's own room, and nothing told this module who may be in it."""
+    _configure(settings, MEDIA_BOUNDARY="webhook")
+    Room.objects.all().delete()
+    for _ in range(3):
+        assert _joined(client, f"{denied.pk}_tab", **_stated(denied)).status_code == 200
+    assert FakeProvider.removals == []
+    assert [ROOM in r.getMessage() for r in caplog.records
+            if r.name == "stapel_video.admission"] == [True]
+
+
+def test_a_hosts_own_refusal_removes_whatever_the_room(client, settings, denied):
+    _configure(
+        settings, MEDIA_BOUNDARY="webhook", MEDIA_ADMISSION_RESOLVER=lambda grant: False
+    )
+    Room.objects.all().delete()
+    _joined(client, f"{denied.pk}_tab", **_stated(denied))
+    assert FakeProvider.removals == [(ROOM, str(denied.pk))]
+
+
+# ── A removal that failed keeps what was recorded ──────────────────────────
+
+
+def _failing(settings, monkeypatch):
+    from django.db import connection
+
+    _configure(settings, MEDIA_BOUNDARY="webhook")
+    monkeypatch.setitem(connection.settings_dict, "ATOMIC_REQUESTS", True)
+
+    def _down(self, room, user_id):
+        raise VideoProviderError("media server unreachable")
+
+    monkeypatch.setattr(FakeProvider, "remove_participant", _down)
+
+
+def test_the_span_survives_a_failed_removal(client, settings, denied, monkeypatch):
+    _failing(settings, monkeypatch)
+    client.raise_request_exception = False
+    assert _joined(client, f"{denied.pk}_tab", **_stated(denied)).status_code == 500
+    assert ParticipantSpan.objects.filter(room_key=ROOM).count() == 1
+
+
+def test_a_handler_that_failed_is_still_rolled_back(client, settings, denied, monkeypatch):
+    """Its own error is the one reported, not the removal's."""
+    _failing(settings, monkeypatch)
+
+    def _half(parsed):
+        RoomParticipant.objects.all().delete()
+        raise LookupError("handler")
+
+    settings.STAPEL_VIDEO = {
+        **settings.STAPEL_VIDEO, "WEBHOOK_HANDLERS": {"participant_joined": _half},
+        "MEDIA_ADMISSION_RESOLVER": lambda grant: False,
+    }
+    with pytest.raises(LookupError):
+        _joined(client, f"{denied.pk}_tab", **_stated(denied))
+    assert RoomParticipant.objects.exists()

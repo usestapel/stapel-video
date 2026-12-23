@@ -10,8 +10,8 @@ from django.core.management.base import BaseCommand
 
 class Command(BaseCommand):
     help = (
-        "Expire overdue rings, cap runaway calls, and close accepted calls "
-        "the media server says are not happening."
+        "Expire overdue rings, cap runaway calls, close accepted calls the media "
+        "server says are not happening, and delete media rooms left behind."
     )
 
     def handle(self, *args, **options):
@@ -20,5 +20,5 @@ class Command(BaseCommand):
         result = sweep_calls()
         self.stdout.write(
             "calls: {expired} expired, {capped} capped, {reconciled} "
-            "reconciled ({checked} rosters read)".format(**result)
+            "reconciled ({checked} rosters read), {rooms_deleted} media rooms deleted".format(**result)
         )

@@ -139,7 +139,7 @@ def test_protected_paths_carry_jwt_security():
     schema = json.loads((DOCS / "schema.json").read_text())
     missing = []
     for path, operations in schema["paths"].items():
-        if path.endswith(("/webhook", "/media/admission")):
+        if path in ("/video/api/v1/webhook", "/video/api/v1/media/admission"):
             continue
         for method, op in operations.items():
             if method not in ("get", "post", "put", "patch", "delete"):

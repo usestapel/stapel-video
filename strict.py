@@ -7,6 +7,7 @@ the person asking.
 """
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 
@@ -15,13 +16,14 @@ from rest_framework.exceptions import APIException
 logger = logging.getLogger(__name__)
 
 
-def allows(name: str, fn, *args, **kwargs) -> bool:
+def allows(name: str, fn, *args, or_raise=None, **kwargs) -> bool:
     """Did ``fn(*args, **kwargs)`` answer a literal ``True``?
 
     Any other return value and any exception is a refusal, and is logged unless
     it is a literal ``False``. ``name`` is the setting, for that log line. An
     ``APIException`` passes through: it is how a host answers "could not find
-    out" (503) rather than "no".
+    out" (503) rather than "no". With ``or_raise`` (such an exception class) that
+    is also the answer to any other exception.
     """
     try:
         answer = fn(*args, **kwargs)
@@ -29,6 +31,8 @@ def allows(name: str, fn, *args, **kwargs) -> bool:
         raise
     except Exception:
         logger.exception("video: %s raised; refusing", name)
+        if or_raise is not None:
+            raise or_raise()
         return False
     if answer is True:
         return True
@@ -58,8 +62,8 @@ def why_never_true(fn) -> str | None:
         return "is not callable"
     if inspect.isclass(fn):
         return "is a class, so calling it makes an instance"
-    while hasattr(fn, "func") and hasattr(fn, "keywords"):
-        fn = fn.func  # functools.partial
+    while isinstance(fn, functools.partial):
+        fn = fn.func
     for target in (fn, getattr(type(fn), "__call__", None)):
         if iscoroutinefunction(target) or inspect.isasyncgenfunction(target):
             return "is an async function, so calling it only makes a coroutine"

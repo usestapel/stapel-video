@@ -2,7 +2,7 @@
 
 Video calls: rooms with shareable join codes, an access-level admission model (public / scope-trusted / restricted lobby) with a realtime waiting room over WebSockets, host admit/deny controls, join-token minting through a pluggable video-provider seam (LiveKit by default), a recording-egress seam (start/stop + a video.egress_ended event) that integrates with stapel-recordings by event and never by import, and a presence meter — per-connection spans fed by the media server's own join/leave webhooks, reconciled by a sweeper so a crashed client cannot bill forever, and read back as unioned presence time and a co-presence matrix for whatever prices them, partitioned by an opaque scope_key carried on the join grant so a workspace administrator can read their own people's monthly call time behind their own mandate.
 
-Contract: axes 10 · surface 53 · extension points 18 · operations 16 · error codes 61.
+Contract: axes 10 · surface 55 · extension points 18 · operations 16 · error codes 62.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Configuration axes — what a product switches on
@@ -39,6 +39,8 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   The default media admission rule: in a live call, the caller and a callee who accepted; in a room, whoever was admitted, including somebody who left. Fall back to it from a host resolver for the rooms this module owns.
 - backfill_scope_keys — stapel_video.presence.backfill_scope_keys
   Stamp scope_key onto spans recorded before the grant carried one, using a host callable room_key -> scope_key|None (the management command video_backfill_scope is its CLI). Idempotent because the population is defined as scope_key IS NULL, so a crashed run resumes and a second run is a no-op — an UPDATE written by hand is neither.
+- clear_denials — stapel_video.services.clear_denials
+  Take back mistaken removals or denials in a RoomParticipant queryset; the room's rules decide the next join. The admin action uses it.
 - close_from_room — stapel_video.calls.services.close_from_room
   End whatever call lives in a media room, by room name — the one door the witnesses of an ending share (room_finished, a reconnect window that ran out, the reconciler). Idempotent by construction, so the second witness to arrive changes nothing rather than restating the duration.
 - close_span — stapel_video.presence.close_span
@@ -79,6 +81,9 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   Erase a person from the meter without destroying the meter: their user_id becomes a keyed digest, so counters and pair overlaps do not move. Already wired into the GDPR provider; deleting the spans instead silently restates closed periods.
 - purge_presence_spans — stapel_video.tasks.purge_presence_spans
   The schedulable form of span retention (400 days by default). A retention window nothing runs is a number in a settings file, and stapel_video.W004 says so at boot.
+- remove_participant — stapel_video.services.remove_participant
+  instead of: stapel_video.providers.VideoProvider.remove_participant
+  Remove a person from a room: stores the refusal (denied; a join does not undo it), then disconnects all their connections. The provider's own remove_participant only disconnects, and the media boundary keeps letting them in. The caller decides who may. Safe to repeat.
 - stop_egress — stapel_video.services.stop_egress
   instead of: livekit.api.LiveKitAPI.egress.stop_egress, stapel_video.providers.VideoProvider.stop_room_egress
   Stop an active recording through the configured provider — the counterpart of start_egress and the only stop worth calling: the seam is where "stopping an already-finished egress must not raise" is guaranteed, so a stop racing the natural end of a call is not an error the product has to handle.
@@ -213,7 +218,7 @@ Paths are relative to `/video/api/v1/`.
 - GET /scopes/{scope_key}/usage/ — video_api_v1_scopes_usage_retrieve
 - POST /webhook — video_api_v1_webhook_create
 
-## Error codes (61) — the StapelError envelope
+## Error codes (62) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.bad_request [400] fix_input
 - error.400.captcha_invalid [400] retry
@@ -264,6 +269,7 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.409.video_call_busy [409] fix_input
 - error.409.video_call_key_reused [409] fix_input
 - error.409.video_call_not_accepted [409] fix_input
+- error.409.video_call_other_session [409] fix_input
 - error.409.video_call_state [409] fix_input
 - error.410.gone [410] retry
 - error.413.payload_too_large [413] retry

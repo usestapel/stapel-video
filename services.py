@@ -9,9 +9,11 @@ stapel-recordings model (integration is by comm event only).
 """
 from __future__ import annotations
 
+import logging
 import uuid as _uuid
 
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 
 from .models import (
     AccessLevel,
@@ -29,6 +31,9 @@ from .realtime import (
     notify_lobby,
 )
 from .scope import is_scope_member
+from .webhook_health import record_accepted, record_grant, record_rejected
+
+logger = logging.getLogger(__name__)
 
 
 def _display_name(user) -> str:
@@ -140,7 +145,7 @@ def _mint_token(room: Room, user, client_session_id: str | None = None) -> str:
     an hour later. ``Room.scope_key`` is `""` for an unpartitioned host, which
     the presence writer stores as NULL rather than as a tenant named "".
     """
-    return get_video_provider().mint_join_token(
+    token = get_video_provider().mint_join_token(
         room.provider_room_ref or room.join_code,
         user.pk,
         _display_name(user),
@@ -148,6 +153,8 @@ def _mint_token(room: Room, user, client_session_id: str | None = None) -> str:
         client_session_id,
         scope_key=room.scope_key or None,
     )
+    record_grant()
+    return token
 
 
 def _should_auto_admit(room: Room, user, request) -> bool:
@@ -155,13 +162,12 @@ def _should_auto_admit(room: Room, user, request) -> bool:
         return True
     if room.access_level == AccessLevel.PUBLIC:
         return True
-    if room.access_level == AccessLevel.SCOPE_TRUSTED:
-        if is_scope_member(request, room.scope_key):
-            return True
     # A host who dropped the lobby mid-call (admit_required off) lets anyone in.
     if not room.admit_required:
         return True
-    return False
+    return room.access_level == AccessLevel.SCOPE_TRUSTED and is_scope_member(
+        request, room.scope_key
+    )
 
 
 def join_room(
@@ -215,26 +221,69 @@ def _rejoin(
     request,
     client_session_id: str | None = None,
 ) -> dict:
-    """A join by someone this room already holds a row for."""
+    """A join by someone this room already holds a row for.
+
+    Somebody who left is asked in again by the room's rules, unless another of
+    their connections is still in the call (:func:`_still_connected`). Every
+    change is conditional on the status it was decided on, so a removal that
+    lands meanwhile stands.
+    """
     # DENIED is sticky for this room: honour the host's rejection.
     if participant.status == ParticipantStatus.DENIED:
         return {"status": "denied", "room": room, "participant": participant}
-    # A previously-admitted user who left is auto-readmitted.
-    if participant.status == ParticipantStatus.LEFT:
-        participant.status = ParticipantStatus.ADMITTED
-        participant.left_at = None
-        participant.save(update_fields=["status", "left_at"])
-        return _admitted(room, participant, user, client_session_id)
     if participant.status == ParticipantStatus.ADMITTED:
         return _admitted(room, participant, user, client_session_id)
-    # Still waiting — and the answer may have changed since (a host dropped
-    # the lobby, the joiner joined the scope), so ask again rather than
-    # sentencing them to the row they got the first time.
-    if _should_auto_admit(room, user, request):
-        participant.status = ParticipantStatus.ADMITTED
-        participant.save(update_fields=["status"])
+    # Left, or still waiting — and the answer may have changed since (a host
+    # dropped the lobby, the joiner joined the scope), so ask again.
+    admit = _should_auto_admit(room, user, request) or (
+        participant.status == ParticipantStatus.LEFT and _still_connected(room, user)
+    )
+    if not _move(
+        participant, ParticipantStatus.ADMITTED if admit else ParticipantStatus.WAITING,
+        left_at=None,
+    ):
+        participant.refresh_from_db()
+        return _rejoin(room, participant, user, request, client_session_id)
+    if admit:
         return _admitted(room, participant, user, client_session_id)
     return _wait(room, participant, user)
+
+
+def _move(participant: RoomParticipant, status: str, **also) -> bool:
+    """Change the status, if the row still has the one *participant* was read
+    with. Returns whether it did."""
+    moved = RoomParticipant.objects.filter(
+        pk=participant.pk, status=participant.status
+    ).update(status=status, **also)
+    if moved:
+        for name, value in {"status": status, **also}.items():
+            setattr(participant, name, value)
+    return bool(moved)
+
+
+def _still_connected(room: Room, user) -> bool:
+    """Is any connection of this person in the media room right now?
+
+    The row is one per person, so a page left in one browser marks somebody as
+    gone whose other browser is still in the call. The media server knows; where
+    it cannot be asked, the presence meter's open spans answer.
+    """
+    from .models import ParticipantSpan
+    from .providers import MediaGrant, VideoProviderError
+
+    room_ref = room.provider_room_ref or room.join_code
+    try:
+        roster = get_video_provider().list_participants(room_ref) or []
+    except (NotImplementedError, ImportError, VideoProviderError):
+        return ParticipantSpan.objects.filter(
+            room_key=room_ref, user_id=str(user.pk), left_at__isnull=True
+        ).exists()
+    return any(
+        MediaGrant(
+            room=room_ref, identity=row["identity"], user_id=row.get("stated_user_id")
+        ).belongs_to(user.pk)
+        for row in roster
+    )
 
 
 def _wait(room: Room, participant: RoomParticipant, user) -> dict:
@@ -270,10 +319,8 @@ def admit_participant(room: Room, participant_id) -> RoomParticipant | None:
     token and pushes ``lobby.admitted`` to the group. Returns the participant,
     or None if no waiting participant matches."""
     participant = _waiting(room, participant_id)
-    if participant is None:
+    if participant is None or not _move(participant, ParticipantStatus.ADMITTED):
         return None
-    participant.status = ParticipantStatus.ADMITTED
-    participant.save(update_fields=["status"])
     token = _mint_token(room, participant.user)
     notify_lobby(
         room.join_code,
@@ -293,10 +340,13 @@ def admit_participant(room: Room, participant_id) -> RoomParticipant | None:
 def deny_participant(room: Room, participant_id) -> RoomParticipant | None:
     """Deny a waiting participant (host-only). Pushes ``lobby.denied``."""
     participant = _waiting(room, participant_id)
-    if participant is None:
+    if participant is None or not _move(participant, ParticipantStatus.DENIED):
         return None
-    participant.status = ParticipantStatus.DENIED
-    participant.save(update_fields=["status"])
+    _tell_denied(room, participant)
+    return participant
+
+
+def _tell_denied(room: Room, participant: RoomParticipant) -> None:
     notify_lobby(
         room.join_code,
         SIGNAL_DENIED,
@@ -305,7 +355,47 @@ def deny_participant(room: Room, participant_id) -> RoomParticipant | None:
             "user_id": str(participant.user_id),
         },
     )
+
+
+def remove_participant(room: Room, user_id) -> RoomParticipant | None:
+    """Remove a person from a room: refuse them from now on, then disconnect them.
+
+    The caller has decided that whoever asks may do this. The refusal is stored
+    first (``DENIED``, which a join does not undo) and the disconnect of all their
+    connections follows the commit, so a client that reconnects at once is already
+    refused by the media boundary. Without one (``MEDIA_BOUNDARY``) the token they
+    hold still opens the room until it expires.
+
+    Returns the row, or None if this person has none; they are disconnected either
+    way. A provider failure is raised, after the refusal was stored. Calling again
+    is safe and repeats the disconnect. Undone by :func:`clear_denials`.
+    """
+    participant = RoomParticipant.objects.filter(room=room, user_id=user_id).first()
+    if participant is not None:
+        was_waiting = participant.status == ParticipantStatus.WAITING
+        # Whatever the row says by now: a removal wins over a join.
+        RoomParticipant.objects.filter(pk=participant.pk).update(
+            status=ParticipantStatus.DENIED
+        )
+        participant.status = ParticipantStatus.DENIED
+        if was_waiting:
+            _tell_denied(room, participant)
+    room_ref = room.provider_room_ref or room.join_code
+    transaction.on_commit(
+        lambda: get_video_provider().remove_participant(room_ref, user_id)
+    )
     return participant
+
+
+def clear_denials(participants) -> int:
+    """Take back the refusals in this ``RoomParticipant`` queryset.
+
+    For a mistake: the person counts as somebody who left, so the room's own rules
+    decide their next join. Returns how many rows changed.
+    """
+    return participants.filter(status=ParticipantStatus.DENIED).update(
+        status=ParticipantStatus.LEFT, left_at=timezone.now()
+    )
 
 
 def _waiting(room: Room, participant_id) -> RoomParticipant | None:
@@ -355,17 +445,34 @@ def handle_webhook(body: bytes, auth_header: str) -> dict:
     and answering 4xx would make the provider retry a delivery that was
     perfectly correct.
 
-    The media boundary is applied after the handler and whatever it did
-    (:func:`stapel_video.admission.enforce_on_join`).
+    A join into a finished call and the media boundary are dealt with after the
+    handler and whatever it did (:func:`stapel_video.calls.media_room.close_if_rejoined`,
+    :func:`stapel_video.admission.enforce_on_join`). An error of the handler is the
+    one raised; ``RemovalFailed`` is raised only when the handler succeeded, so a
+    caller that answers it instead of raising keeps what the handler wrote.
     """
-    from .admission import enforce_on_join
+    from .admission import RemovalFailed, enforce_on_join
+    from .calls.media_room import close_if_rejoined
+    from .providers import VideoProviderError
     from .webhooks import get_webhook_handler
 
-    parsed = get_video_provider().parse_webhook(body, auth_header)
+    try:
+        parsed = get_video_provider().parse_webhook(body, auth_header)
+    except VideoProviderError:
+        record_rejected()
+        raise
+    record_accepted()
     handler = get_webhook_handler(parsed.get("event") or "")
     try:
         if handler is not None:
             handler(parsed)
-    finally:
-        enforce_on_join(parsed)
+    except Exception:
+        close_if_rejoined(parsed)
+        try:
+            enforce_on_join(parsed)
+        except RemovalFailed:
+            logger.exception("video: a refused participant was not removed")
+        raise
+    close_if_rejoined(parsed)
+    enforce_on_join(parsed)
     return parsed

@@ -240,7 +240,7 @@
     "/video/api/v1/calls/{call_id}/token": {
       "post": {
         "operationId": "video_api_v1_calls_token_create",
-        "description": "``POST /calls/{id}/token`` — a fresh credential for a call in progress.\n\nA media token is presented AGAIN on every full reconnect and nothing\nre-mints it automatically, so without this endpoint the token's TTL is a\nhard ceiling on coming back from a tunnel — and the failure looks like a\nnetwork fault rather than an expiry. Live calls only: re-minting a grant\nfor a call that is over would hand out a key to a room nobody is in.\n\nThe callee of a call that is still ringing gets 409\n``video_call_not_accepted``: their first token comes from ``accept``. The\ncaller already holds one from ``POST /calls`` and may renew it.\n\nA callee naming another ``client_session_id`` than the one that accepted gets\n409 ``video_call_state``: the call stays on the device that answered it.\nWithout one, or when ``accept`` named none, the token is minted.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "``POST /calls/{id}/token`` — a fresh credential for a call in progress.\n\nA media token is presented AGAIN on every full reconnect and nothing\nre-mints it automatically, so without this endpoint the token's TTL is a\nhard ceiling on coming back from a tunnel — and the failure looks like a\nnetwork fault rather than an expiry. Live calls only: re-minting a grant\nfor a call that is over would hand out a key to a room nobody is in.\n\nThe callee of a call that is still ringing gets 409\n``video_call_not_accepted``: their first token comes from ``accept``. The\ncaller already holds one from ``POST /calls`` and may renew it.\n\nA party naming another ``client_session_id`` than the one that placed or\naccepted the call gets 409 ``video_call_other_session``: the call is still on,\nand stays on that device. Without one, or when the call or ``accept`` named\nnone, the token is minted. A client keeps its session id across restarts.\n\n**Permissions:** `IsAuthenticated`",
         "parameters": [
           {
             "in": "path",
@@ -322,14 +322,15 @@
     "/video/api/v1/media/admission": {
       "get": {
         "operationId": "video_api_v1_media_admission_retrieve",
-        "description": "``GET /video/api/v1/media/admission`` — may this media connection open?\n\nAsked by the reverse proxy in front of the media server, once per connection\n(nginx ``auth_request``), not by clients. ``X-Original-URI`` carries the\noriginal request target with its query and ``X-Original-Authorization`` the\noriginal header; the signed media token in either is the only credential\nread.\n\n204 lets the connection through. 403 refuses it. 503 means there is no\nverdict: a client may retry it, and stops on a 403. The body is always empty.\n\n**Permissions:** `AllowAny`",
+        "description": "``GET /video/api/v1/media/admission`` — may this media connection open?\n\nAsked by the reverse proxy in front of the media server, once per connection\n(nginx ``auth_request``), not by clients. ``X-Original-URI`` carries the\noriginal request target with its query and ``X-Original-Authorization`` the\noriginal header; the signed media token in either is the only credential\nread.\n\n204 lets the connection through. 403 refuses it, also when no token was\npresented at all. 503 means there is no verdict: a client may retry it, and\nstops on a 403. The body is always empty.\n\nThe request headers hold a live credential, so Django's own report of a 4xx or\n5xx, which passes the request on to loggers and mail, is switched off. What is\nworth knowing is logged by :mod:`stapel_video.admission`, without the token.\n\n**Permissions:** `AllowAny`",
         "parameters": [
           {
             "in": "header",
             "name": "X-Original-Authorization",
             "schema": {
               "type": "string"
-            }
+            },
+            "description": "Always forwarded by the proxy; absent only when the client sent no Authorization header."
           },
           {
             "in": "header",

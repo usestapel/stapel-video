@@ -6,7 +6,11 @@ The participants listing uses stapel-core's ``AnchorPagination`` (limit/offset
 is forbidden shelf-wide). The webhook ingress is unauthenticated — the provider
 signs it, and ``services.handle_webhook`` verifies the signature.
 """
+import logging
+
+from django.db import transaction
 from django.http import HttpResponse
+from django.utils.decorators import method_decorator
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import permissions, status
 from rest_framework.throttling import ScopedRateThrottle
@@ -19,7 +23,7 @@ from stapel_core.django.api.permissions import (
 )
 
 from . import services
-from .admission import verdict_for_request
+from .admission import RemovalFailed, verdict_for_request
 from .dto import (
     AdmitResponse,
     DenyResponse,
@@ -58,6 +62,8 @@ from .serializers import (
     RoomResponseSerializer,
     ScopeUsageResponseSerializer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ParticipantAnchorPagination(AnchorPagination):
@@ -526,6 +532,8 @@ def _months(raw) -> int:
     return value
 
 
+# Not atomic: opening a transaction on a dead database would be a 500.
+@method_decorator(transaction.non_atomic_requests, name="dispatch")
 @extend_schema(tags=["Video"])
 class MediaAdmissionView(APIView):
     """``GET /video/api/v1/media/admission`` — may this media connection open?
@@ -536,8 +544,13 @@ class MediaAdmissionView(APIView):
     original header; the signed media token in either is the only credential
     read.
 
-    204 lets the connection through. 403 refuses it. 503 means there is no
-    verdict: a client may retry it, and stops on a 403. The body is always empty.
+    204 lets the connection through. 403 refuses it, also when no token was
+    presented at all. 503 means there is no verdict: a client may retry it, and
+    stops on a 403. The body is always empty.
+
+    The request headers hold a live credential, so Django's own report of a 4xx or
+    5xx, which passes the request on to loggers and mail, is switched off. What is
+    worth knowing is logged by :mod:`stapel_video.admission`, without the token.
     """
 
     permission_classes = [permissions.AllowAny]
@@ -552,7 +565,13 @@ class MediaAdmissionView(APIView):
     @extend_schema(
         parameters=[
             OpenApiParameter("X-Original-URI", str, OpenApiParameter.HEADER, required=True),
-            OpenApiParameter("X-Original-Authorization", str, OpenApiParameter.HEADER),
+            OpenApiParameter(
+                "X-Original-Authorization", str, OpenApiParameter.HEADER,
+                description=(
+                    "Always forwarded by the proxy; absent only when the client "
+                    "sent no Authorization header."
+                ),
+            ),
         ],
         responses={204: None, 403: None, 503: None},
     )
@@ -560,11 +579,14 @@ class MediaAdmissionView(APIView):
         verdict = verdict_for_request(
             request.META.get("HTTP_X_ORIGINAL_URI"),
             request.META.get("HTTP_X_ORIGINAL_AUTHORIZATION"),
+            request.META.get("HTTP_AUTHORIZATION"),
         )
-        return HttpResponse(
+        response = HttpResponse(
             status={True: 204, False: 403, None: 503}[verdict],
             headers={"Cache-Control": "no-store"},
         )
+        response._has_been_logged = True  # read by django.utils.log.log_response
+        return response
 
 
 @extend_schema(tags=["Video"])
@@ -585,4 +607,9 @@ class WebhookIngressView(APIView):
             parsed = services.handle_webhook(request.body, auth_header)
         except VideoProviderError:
             return StapelErrorResponse(400, ERR_400_INVALID_WEBHOOK)
+        except RemovalFailed as exc:
+            # Answered, not raised: what the handler recorded stays under
+            # ATOMIC_REQUESTS. The 500 asks the media server to deliver it again.
+            logger.error("video: %s", exc)
+            return HttpResponse(status=500)
         return StapelResponse({"event": parsed.get("event"), "ok": True})  # noqa: R006

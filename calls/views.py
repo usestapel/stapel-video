@@ -24,6 +24,7 @@ from ..errors import (
     ERR_409_CALL_BUSY,
     ERR_409_CALL_KEY_REUSED,
     ERR_409_CALL_NOT_ACCEPTED,
+    ERR_409_CALL_OTHER_SESSION,
     ERR_409_CALL_STATE,
     ERR_503_CALL_PROVIDER,
 )
@@ -315,9 +316,10 @@ class CallTokenView(_CallActionView):
     ``video_call_not_accepted``: their first token comes from ``accept``. The
     caller already holds one from ``POST /calls`` and may renew it.
 
-    A callee naming another ``client_session_id`` than the one that accepted gets
-    409 ``video_call_state``: the call stays on the device that answered it.
-    Without one, or when ``accept`` named none, the token is minted.
+    A party naming another ``client_session_id`` than the one that placed or
+    accepted the call gets 409 ``video_call_other_session``: the call is still on,
+    and stays on that device. Without one, or when the call or ``accept`` named
+    none, the token is minted. A client keeps its session id across restarts.
     """
 
     request_serializer_class = CallSessionRequestSerializer
@@ -337,6 +339,8 @@ class CallTokenView(_CallActionView):
             )
         except services.CallNotAccepted:
             return StapelErrorResponse(409, ERR_409_CALL_NOT_ACCEPTED)
+        except services.CallHeldElsewhere:
+            return StapelErrorResponse(409, ERR_409_CALL_OTHER_SESSION)
         except services.InvalidCallState:
             return StapelErrorResponse(409, ERR_409_CALL_STATE)
         except services.CallProviderUnavailable:

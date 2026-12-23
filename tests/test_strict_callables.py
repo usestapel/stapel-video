@@ -180,7 +180,10 @@ def _join(api_client, user, room):
     return api_client.post(f"/video/api/v1/rooms/{room.join_code}/join", {}, format="json")
 
 
-@refused
+@pytest.mark.parametrize(
+    "answer", [v for v in NOT_TRUE.values() if v is not _raises],
+    ids=[k for k, v in NOT_TRUE.items() if v is not _raises],
+)
 @pytest.mark.django_db
 def test_skipping_the_lobby_needs_a_literal_true(
     api_client, user, other_user, settings, answer
@@ -341,3 +344,54 @@ def test_the_check_is_registered():
     from django.core.checks.registry import registry
 
     assert checks.check_authorization_callables in registry.registered_checks
+
+
+# ── A membership question that failed ──────────────────────────────────────
+
+
+@pytest.fixture
+def trusted_room(user):
+    return Room.objects.create(
+        created_by=user, join_code="aaa-bbbb-ccc", access_level="scope_trusted"
+    )
+
+
+def _knock(api_client, person):
+    api_client.force_authenticate(user=person)
+    return api_client.post("/video/api/v1/rooms/aaa-bbbb-ccc/join", {}, format="json")
+
+
+@pytest.mark.django_db
+def test_a_membership_check_that_raises_is_503_and_writes_no_row(
+    api_client, trusted_room, other_user, settings
+):
+    _configure(settings, SCOPE_PROVIDER=_scope_provider(is_member=_raises))
+    assert _knock(api_client, other_user).status_code == 503
+    assert not trusted_room.participants.exists()
+
+
+@pytest.mark.django_db
+def test_a_room_without_a_lobby_does_not_ask_who_is_a_member(
+    api_client, trusted_room, other_user, settings
+):
+    Room.objects.update(admit_required=False)
+    _configure(settings, SCOPE_PROVIDER=_scope_provider(is_member=_raises))
+    assert _knock(api_client, other_user).data["status"] == "admitted"
+
+
+def test_the_boot_check_reads_partials_only():
+    """An object that answers every attribute, and one that names its target."""
+    from unittest.mock import Mock
+
+    from stapel_video.strict import why_never_true
+
+    class Sync:
+        func, keywords = staticmethod(_async_yes), {}
+
+        def __call__(self, *args):
+            return True
+
+    assert why_never_true(Mock(return_value=True, spec=["func", "keywords", "__call__"])) is None
+    assert why_never_true(Sync()) is None
+    nested = functools.partial(functools.partial(_AsyncCallable()))
+    assert "async" in why_never_true(nested)

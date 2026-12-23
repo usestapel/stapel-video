@@ -23,6 +23,13 @@ class VideoConfig(AppConfig):
         if not any(p.section == "video" for p in gdpr_registry.providers):
             gdpr_registry.register(VideoGDPRProvider())
 
+        # Whether the media server's webhooks arrive, on /api/health/.
+        from stapel_core.django.monitoring.health import register_dependency_check
+
+        from .webhook_health import probe
+
+        register_dependency_check("video_webhooks", probe)
+
         # The erasure protocol (stapel-gdpr 0.5.0+), implemented once in
         # stapel-core: gdpr.erasure.requested -> erase -> gdpr.section.erased
         # with a deterministic receipt inside the erase's transaction, plus

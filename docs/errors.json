@@ -425,6 +425,14 @@
     "owner": "stapel_video"
   },
   {
+    "code": "error.409.video_call_other_session",
+    "status": 409,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "This call is held on another device",
+    "owner": "stapel_video"
+  },
+  {
     "code": "error.409.video_call_state",
     "status": 409,
     "params": [],

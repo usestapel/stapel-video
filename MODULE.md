@@ -17,8 +17,8 @@
 - **Admission model** — `join` resolves the access level: `public` = auto-admit;
   `scope_trusted` = auto-admit members of the scope (via the `SCOPE_PROVIDER`
   seam), others lobby; `restricted` = only the host auto-admits, everyone else
-  lobbies. A `denied` guest is sticky (re-join stays denied); a `left` guest is
-  auto-readmitted. A host who drops the lobby (`admit_required=False`) lets
+  lobbies. A `denied` guest is sticky (re-join stays denied); a `left` guest asks
+  again, unless another connection of theirs is still in the room. A host who drops the lobby (`admit_required=False`) lets
   anyone in.
 - **Realtime lobby, on the fleet substrate (0.9.0)** — one ephemeral Signal
   stream, `video:lobby:<join_code>`, carrying `lobby.waiting` /
@@ -159,7 +159,8 @@ host returns e.g. the active `workspace_id` (as a string) and real membership.
 **Only a literal `True` authorizes.** `is_member`, `CALL_AUTHORIZER` (§ 4b) and
 `USAGE_AUTHORIZER` (§ 7) are called through `stapel_video.strict.allows`: any
 other return value (`None`, `1`, a model row, a coroutine) and any exception is
-a refusal, logged with the setting's name. A DRF `APIException` passes through,
+a refusal, logged with the setting's name. An exception from `is_member` is 503
+instead, so that a join leaves no row behind. A DRF `APIException` passes through,
 so a host that could not find out can answer 503. They must be plain functions,
 not `async def`; `stapel_video.E013` rejects async functions, classes and
 generators at boot. `resolve` must return a string (`""` for no scope); anything
@@ -258,9 +259,14 @@ posting to `/calls/{id}/token`, which serves the callee of an accepted call.
 
 **The call stays on the device that answered.** When `accept` named a session,
 `/calls/{id}/token` answers a callee who names a different one 409
-`video_call_state`. The same session, or none, gets a token; so does any session
-when `accept` named none. The caller's session is not stored, so the caller may
-renew from any device.
+`video_call_other_session`. The call is still on (an ended one is
+`video_call_state`). The same session, or none, gets a token; so does any session
+when `accept` named none. The caller's side is the same, by the session `POST
+/calls` named; a repeat of it with the same `client_call_id` and another session
+moves the caller's side there. Limit: a caller that named no session is not held
+to one. A client therefore stores its session id per install or tab. One that lost
+it, for example in a restart, recovers by asking again without a
+`client_session_id`.
 
 **The session id is unique per tab and per device.** Keep it across a reload of
 the same tab, and never share it between the tabs of one browser (not in
@@ -341,6 +347,14 @@ ends the call at its first pass after the departure, though not before
 set), and the time until then counts as duration. With no sweeper nothing closes
 it until a party hangs up or a later event stamped after the answer arrives.
 This affects availability (both read as busy) and metering, not access.
+
+**The media room goes with the call.** Every end above deletes the media room
+once it is committed and both `call.ended` frames are sent, so whoever is still
+connected is disconnected by the media server. Ending the call never waits for a
+success: a failed deletion is logged, leaves `Call.media_closed_at` NULL, and the
+sweeper repeats it (`calls/media_room.py`). A reported join into a finished call's
+room deletes it again, at every `MEDIA_BOUNDARY`. A provider without `delete_room`
+keeps the old behaviour and says so in the log.
 
 **Frames** on `video:user:<user_id>`:
 
@@ -512,7 +526,25 @@ directly and the check never runs. Nothing in this package can see that.
 proxy sends `X-Original-URI` (the raw request target, with its query) and
 `X-Original-Authorization`, and gets an empty 204 (let in), 403 (refuse) or 503
 (no verdict). A web client stops retrying on a 403, so everything that could not
-be found out is 503, including a missing `X-Original-URI`. The token is the only
+be found out is 503. A request that presents no token is refused without a query
+or a log line.
+
+**The proxy must send both headers.** The media server reads the token from
+`Authorization` before the one in the query, so a proxy that leaves
+`X-Original-Authorization` out would let one token be judged and another be used.
+The endpoint refuses two tokens that differ. It gives no verdict, and logs why,
+when the subrequest itself carries an `Authorization` and no
+`X-Original-Authorization`, or a token and no `X-Original-URI`. If the proxy drops
+both `Authorization` and its copy, nothing here can see it.
+
+**What it logs.** Never the token or the query, and each kind of problem once per
+ten minutes and process. Django's own report of a 4xx or 5xx (`django.request`, the
+mail to `ADMINS`) is off for this endpoint, because it carries the request headers.
+An error tracker that attaches request headers has to mask `X-Original-URI` and
+`X-Original-Authorization`. It answers under `ATOMIC_REQUESTS` with the database
+down too.
+
+The token is the only
 credential: its signature, issuer and validity period are checked before any
 query. A request that carries two tokens, or spells `access_token` another way,
 is refused, because the media server might read the other one. The endpoint is
@@ -520,12 +552,20 @@ not throttled here, since all its requests come from the proxy's address.
 
 **The default rule** (`stapel_video.admission.admitted_by_rows`): in a live call,
 the caller, and the callee once they accepted; in a room, a participant who is
-`admitted` or `left`. `waiting` and `denied` are refused, and so is a room name
-this module does not know. `left` is let in because the row is one per person
+`admitted` or `left`. `waiting` and `denied` are refused, and so is, by the proxy
+check, a room name this module does not know. `left` is let in because the row is one per person
 while tabs are many, and a token exists only for somebody who was admitted.
 
-**The resolver.** A host with its own rooms points `MEDIA_ADMISSION_RESOLVER` at
-`(grant: MediaGrant) -> bool | None`:
+**A host with its own rooms sets the resolver before it turns either value on.**
+With the default one, `proxy` refuses everybody in those rooms. The webhook line
+leaves them alone and logs a warning, so they are not protected; that includes a
+room of this module whose row was deleted. `stapel_video.W012` says so at boot when
+`LIVE_ROOMS_PROVIDER` shows that there are such rooms; a host that only calls the
+provider has to know it. A resolver of the host's own is taken at its word:
+**whoever it answers `False` for would be removed** from the running room, so it
+returns `None` for a room it does not know.
+
+`MEDIA_ADMISSION_RESOLVER` is `(grant: MediaGrant) -> bool | None`:
 
 ```python
 def may_connect(grant):
@@ -541,14 +581,53 @@ other value and an exception are no verdict. It must be a plain function (`E013`
 (`providers.base.METADATA_USER_ID`), never cut out of the identity. It is `None`
 for a token minted before 0.16.0 or one whose metadata was overwritten:
 `belongs_to` compares the identity with a known id then, and works for both.
+Where user ids are free text that may contain `_`, such a token can fit two people:
+every known one must be let in, and an id that is only the beginning of a longer
+possible one gives no verdict. Such a client asks for a new token.
+
+**After `user.merged`** a token minted for the absorbed account still names it. A
+connection that is open stays, but reconnecting with that token is refused, and
+under `webhook` removed. The client asks for a new token after signing in (`/join`,
+or `/calls/{id}/token`).
 
 **The media server's own participants** (egress, ingress, SIP, agents) are never
 judged, on either path. They are told apart by the token's signed kind and grant,
 not by their name; the `webhook` line also leaves alone a participant whose kind
 the provider does not report.
 
+**Removing somebody** is `services.remove_participant(room, user_id)`: it stores
+`denied`, then disconnects all their connections once that is committed. The
+provider's own `remove_participant` only disconnects, and the check would let them
+back in. A provider failure is raised after the refusal was stored; call again to
+repeat the disconnect. There is no way back in the API. For a mistake, the admin
+action "Take back a removal or denial" on `RoomParticipant`
+(`services.clear_denials`) turns the row into `left`: the token they hold works
+again, and the room's rules decide the next join.
+
+**Coming back after leaving** goes through the room's rules again, and may end in
+the lobby. The row is one per person, so a page left in one browser marks somebody
+as gone who is still in the call in another. A join from `left` therefore first
+asks the media server who is connected (the presence meter where it cannot be
+asked): with another connection there, the person was never gone and is let in.
+
+**Are the webhooks arriving?** The `webhook` value, presence and dropped calls all
+depend on them, and nothing fails when they stop. The time of the last accepted
+webhook and the number of rejected ones are recorded
+(`stapel_video.webhook_health`, one database row, so all workers see it). When a
+media token was handed out `WEBHOOK_SILENCE_MINUTES` (10) ago and no webhook has
+been accepted since, that is a warning, and an error with `MEDIA_BOUNDARY=webhook`:
+the `video_webhooks` check on `/api/health/` reads `error` (the status stays 200),
+the call sweep logs it, and `manage.py video_webhook_status` exits non-zero. It is
+not a Django system check, because an error there would block `migrate`.
+`manage.py video_webhook_status --wait 60` proves that one arrives: start it, join
+a room, and it succeeds on the first accepted webhook.
+
 A host that receives provider webhooks in its own view calls
-`stapel_video.admission.enforce_on_join(parsed)` there. An out-of-tree provider
+`stapel_video.admission.enforce_on_join(parsed)`,
+`calls.media_room.close_if_rejoined(parsed)` and `webhook_health.record_accepted()`
+there. `RemovalFailed` has to become a 5xx, so that the event comes again; answer it
+rather than raise it under `ATOMIC_REQUESTS`, or the presence span is rolled back
+with it. An out-of-tree provider
 implements `read_token` for the endpoint, and puts `kind` and `stated_user_id` on
 webhook participants for the removal; without them the answers are 503 and
 "remove nobody".
@@ -709,8 +788,9 @@ environment variable -> default. Read lazily at call time.
 | `LIVE_ROOMS_PROVIDER` | `…live_rooms.DefaultLiveRoomsProvider` | seam (dotted path), guarded by E008 |
 | `DEFAULT_ACCESS_LEVEL` | `restricted` | **axis** (public\|scope_trusted\|restricted) |
 | `DEFAULT_ADMIT_REQUIRED` | `True` | **axis** (bool) |
-| `MEDIA_BOUNDARY` | `""` | **axis** (`proxy`\|`webhook`\|`accepted_none`) — what refuses a token holder who was removed (§ 4h), guarded by W011/E012 |
+| `MEDIA_BOUNDARY` | `""` | **axis** (`proxy`\|`webhook`\|`accepted_none`) — what refuses a token holder who was removed (§ 4h), guarded by W011/W012/E012 |
 | `MEDIA_ADMISSION_RESOLVER` | `…admission.admitted_by_rows` | seam (dotted path) — who may open a media connection (§ 4h), guarded by E013 |
+| `WEBHOOK_SILENCE_MINUTES` | `10` | tuning — when missing webhooks are reported (§ 4h); `0` = never |
 | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `""` | tuning (default provider) |
 | `JOIN_TOKEN_TTL_SECONDS` | `3600` | tuning |
 | `EGRESS_S3_*` | `""` | tuning (default-provider egress store) |
@@ -842,6 +922,8 @@ it green in this repo.
 `Room` and `RoomParticipant` are `business` (visible, staff-manageable) and
 stay undecorated. `provider_room_ref` is an opaque provider room name, not a
 credential — neither model is `secret` or `ops`.
+
+`WebhookHealth` is not registered; `video_webhook_status` prints it.
 
 `ParticipantSpan` is registered **read-only** (no add, no change, no delete):
 it is a meter written by the ingest and the sweeper and summed into somebody's

@@ -361,7 +361,7 @@ def check_media_boundary(app_configs, **kwargs):
             )
         ]
     gap = (
-        "a person who was removed from a room, or whose call ended, can connect "
+        "a person removed with services.remove_participant, or whose call ended, can connect "
         "again with the media token they already hold, until it expires."
     )
     if boundary == "accepted_none":
@@ -372,7 +372,7 @@ def check_media_boundary(app_configs, **kwargs):
             )
         ]
     if boundary:
-        return []
+        return _check_resolver_knows_the_rooms(boundary)
     return [
         checks.Warning(
             f"STAPEL_VIDEO['MEDIA_BOUNDARY'] is not set: {gap}",
@@ -383,6 +383,39 @@ def check_media_boundary(app_configs, **kwargs):
                 "MODULE.md, Media boundary."
             ),
             id="stapel_video.W011",
+        )
+    ]
+
+
+def _check_resolver_knows_the_rooms(boundary) -> list:
+    """W012: the boundary is on, the host has its own rooms, and the default
+    resolver reads this module's.
+
+    The host saying so is ``LIVE_ROOMS_PROVIDER``. A host that only calls the
+    provider and set neither cannot be seen from here.
+    """
+    from .admission import admitted_by_rows
+    from .conf import video_settings
+    from .live_rooms import DefaultLiveRoomsProvider
+
+    try:
+        rooms = video_settings.LIVE_ROOMS_PROVIDER
+        resolver = video_settings.MEDIA_ADMISSION_RESOLVER
+    except Exception:
+        return []  # E006 and E013 report these
+    if resolver is not admitted_by_rows:
+        return []
+    if issubclass(rooms if isinstance(rooms, type) else type(rooms), DefaultLiveRoomsProvider):
+        return []
+    return [
+        checks.Warning(
+            f"STAPEL_VIDEO['MEDIA_BOUNDARY'] is {boundary!r} and LIVE_ROOMS_PROVIDER "
+            "names rooms of this host's own, which the default "
+            "MEDIA_ADMISSION_RESOLVER does not know: the proxy check refuses "
+            "everybody in them, and the webhook line protects none of them.",
+            hint="Point STAPEL_VIDEO['MEDIA_ADMISSION_RESOLVER'] at a function over "
+                 "those rooms. See MODULE.md, Media boundary.",
+            id="stapel_video.W012",
         )
     ]
 

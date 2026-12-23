@@ -269,7 +269,7 @@ def test_a_renewal_that_names_another_session_is_refused(api_client, user, other
         api_client, other_user, "video-call-token", call.pk, client_session_id="laptop"
     )
     assert resp.status_code == 409
-    assert resp.data["localizable_error"] == "error.409.video_call_state"
+    assert resp.data["localizable_error"] == "error.409.video_call_other_session"
     assert "token" not in resp.data
     assert len(FakeProvider.call_mints) == minted
 

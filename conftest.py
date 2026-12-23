@@ -109,12 +109,17 @@ def _clean_provider_state():
     room roster would make the sweeper's behaviour depend on test order."""
     from stapel_video.tests.fakeprovider import FakeProvider
 
+    from stapel_video import admission
+
+    admission._logged.clear()
     FakeProvider.live = {}
     FakeProvider.call_mints = []
     FakeProvider.call_rooms = []
+    FakeProvider.deletions = []
     FakeProvider.mints = []
     FakeProvider.client_url_value = "wss://fake.example/rtc"
     yield
     FakeProvider.live = {}
     FakeProvider.call_mints = []
     FakeProvider.call_rooms = []
+    FakeProvider.deletions = []

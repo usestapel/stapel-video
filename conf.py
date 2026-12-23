@@ -106,8 +106,8 @@ DEFAULTS = {
     # re-mints it automatically, so a TTL shorter than the longest tolerable
     # call is a call that cannot come back from a tunnel — and the symptom
     # looks like a network fault, not an expiry. The credential's safety
-    # comes from what it grants (one room, publish/subscribe only, a room
-    # capped at two that ends), not from a short clock. `POST
+    # comes from what it grants (one room, publish/subscribe only), not from a
+    # short clock; what stops it after the call is MEDIA_BOUNDARY. `POST
     # /calls/{id}/token` re-mints for a client that wants a fresh one.
     "CALL_TOKEN_TTL_SECONDS": 3600,
     # How often the reconciler expires overdue rings and closes calls whose
@@ -235,6 +235,10 @@ DEFAULTS = {
     # exception) is "no verdict", answered 503. The default reads this
     # module's calls and rooms; a host with its own rooms points it at its own.
     "MEDIA_ADMISSION_RESOLVER": "stapel_video.admission.admitted_by_rows",
+    # Minutes a handed-out media token may go without any webhook from the media
+    # server before that is reported (stapel_video.webhook_health): by the health
+    # endpoint, the call sweep's log and `video_webhook_status`. 0 = never.
+    "WEBHOOK_SILENCE_MINUTES": 10,
     # ── ICE servers handed to the browser (stapel_video.ice) ──────────
     # Added to the media SDK's ICE configuration via `ice_servers` on every
     # grant. Empty by default: no third-party host is a default. STUN URLs,

@@ -230,6 +230,11 @@ class VideoProvider(ABC):
         ordinary answer, not a failure. Raise :class:`VideoProviderError` on
         transport failure.
 
+        It stores nothing, so somebody disconnected this way may connect again.
+        For a room of this module call ``services.remove_participant``. A user id
+        never matches a neighbour's that begins the same: compare
+        :attr:`MediaGrant.user_id`, not a prefix of the identity.
+
         Hosts reach this through their own kick/eviction paths (a host
         removing a guest, a membership revoked upstream). It lives on the
         contract rather than in a host helper because a host helper is a fork
@@ -251,12 +256,11 @@ class VideoProvider(ABC):
     ) -> str:
         """Provision a room that physically cannot hold more than two people.
 
-        The difference from :meth:`create_room` is the cap, and the cap is the
-        whole point. A 1:1 call's first lock is the grant — one room, minted
-        for two named people — but a grant is a signed string, and a signed
-        string can be copied out of a browser. A media server that refuses the
-        third connection cannot be talked out of it, which is why this costs a
-        round trip where ``create_room`` costs none.
+        The difference from :meth:`create_room` is the cap, which costs a round
+        trip where ``create_room`` costs none: a grant can be copied, and the media
+        server refuses the third connection. It holds for the room made here. After
+        :meth:`delete_room`, a media server that creates rooms on join makes an
+        uncapped one.
 
         ``empty_timeout_seconds`` is how long the provider keeps the room
         alive with nobody in it. It is short on purpose: a call room outlives
@@ -269,6 +273,22 @@ class VideoProvider(ABC):
         backend stays valid, and the caller says once, at warning, that the
         cap is not in force on this deployment rather than discovering it from
         a screenshot with three faces in it.
+        """
+        raise NotImplementedError
+
+    def delete_room(self, provider_room_ref: str) -> None:
+        """Delete a media room, disconnecting whoever is in it.
+
+        Called when a call has ended, inside the request that ended it, so an
+        implementation gives up after a few seconds. A room that does not exist is
+        a success. Raise :class:`VideoProviderError` on any other failure: the call
+        sweep tries again.
+
+        It revokes no token. A provider whose rooms are created by the first join
+        gets the room back when somebody uses one.
+
+        Default ``NotImplementedError``: the room then lives until its people
+        leave, and the end of each call says so in the log.
         """
         raise NotImplementedError
 
