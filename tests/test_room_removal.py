@@ -1,5 +1,8 @@
 """Removing somebody from a room, coming back to one, and the way out of a mistake."""
+from datetime import timedelta
+
 import pytest
+from django.utils import timezone
 
 from stapel_video import services
 from stapel_video.models import ParticipantStatus, Room, RoomParticipant
@@ -180,7 +183,38 @@ def test_somebody_who_left_asks_again(api_client, left, other_user):
     resp = _join(api_client, other_user)
     assert resp.data["status"] == "waiting" and not resp.data["token"]
     assert _status(left) == ParticipantStatus.WAITING
+
+
+def test_somebody_who_left_and_is_refused_stays_out(api_client, room, left, other_user):
+    """Nobody of theirs is in the room, so the refusal is about the person: the token
+    they still hold opens nothing until the host lets them in."""
+    gone = open_span(
+        room_key=ROOM, user_id=str(other_user.pk), connection_id="tab",
+        joined_at=timezone.now() - timedelta(minutes=5), closed_at=timezone.now(),
+        close_reason="webhook",
+    )[0]
+    assert gone.left_at is not None
+    _join(api_client, other_user)
+    services.deny_participant(room, left.pk)
+    assert _status(left) == ParticipantStatus.DENIED
     assert not _may_connect(other_user)
+    assert _join(api_client, other_user).status_code == 403
+
+
+def test_refusing_a_second_device_leaves_the_connected_one(
+    api_client, room, left, other_user, monkeypatch, django_capture_on_commit_callbacks
+):
+    """The meter says that another device of theirs is in the room."""
+    _join(api_client, other_user)
+    open_span(room_key=ROOM, user_id=str(other_user.pk), connection_id="tab",
+              joined_at=timezone.now())
+    # The media server is not asked while the host waits for the answer.
+    monkeypatch.setattr(FakeProvider, "list_participants", lambda self, room: 1 / 0)
+    with django_capture_on_commit_callbacks(execute=True):
+        assert services.deny_participant(room, left.pk) is not None
+    assert FakeProvider.removals == []
+    assert _status(left) == ParticipantStatus.LEFT
+    assert _may_connect(other_user)
 
 
 def test_somebody_who_left_an_open_room_walks_back_in(api_client, left, other_user):
@@ -339,3 +373,52 @@ def test_a_removed_person_is_refused_with_the_token_they_hold(
     with django_capture_on_commit_callbacks(execute=True):
         services.remove_participant(room, other_user.pk)
     assert _present() == 403
+
+
+# ── A knock is not an admission, and turning it down is not a removal ──────
+
+
+@pytest.fixture
+def interrupted(api_client, left, other_user):
+    """Let in on one device, whose connection just dropped; a page left on another
+    marked the person as gone, and that other one now waits in the lobby."""
+    assert _join(api_client, other_user).data["status"] == "waiting"
+    left.refresh_from_db()
+    return left
+
+
+def test_a_second_knock_leaves_the_first_admission_alone(interrupted, other_user):
+    assert interrupted.status == ParticipantStatus.WAITING
+    assert _may_connect(other_user)
+
+
+def test_a_removal_outranks_the_earlier_admission(room, interrupted, other_user):
+    services.remove_participant(room, other_user.pk)
+    assert _status(interrupted) == ParticipantStatus.DENIED
+    assert not _may_connect(other_user)
+
+
+def test_a_first_knock_that_was_turned_down_stays_so(api_client, room, other_user):
+    _join(api_client, other_user)
+    row = RoomParticipant.objects.get(user=other_user)
+    assert not _may_connect(other_user)
+    services.deny_participant(room, row.pk)
+    assert _status(row) == ParticipantStatus.DENIED
+    assert not _may_connect(other_user)
+    assert _join(api_client, other_user).status_code == 403
+
+
+# ── The listing ────────────────────────────────────────────────────────────
+
+
+def test_somebody_who_never_was_in_the_room_is_not_listed(
+    api_client, room, user, other_user, django_user_model
+):
+    third = django_user_model.objects.create_user(username="carol", password="x")
+    RoomParticipant.objects.create(room=room, user=third, status=ParticipantStatus.ADMITTED)
+    for person in (other_user, third):
+        services.remove_participant(room, person.pk)
+    api_client.force_authenticate(user=user)
+    listed = api_client.get(f"/video/api/v1/rooms/{ROOM}/participants").json()["items"]
+    assert [(row["user_id"], row["status"]) for row in listed] == [(str(third.pk), "denied")]
+    assert not _may_connect(other_user)

@@ -128,6 +128,8 @@ class RoomParticipant(models.Model):
         max_length=8, choices=ParticipantRole.choices, default=ParticipantRole.GUEST
     )
     joined_at = models.DateTimeField(auto_now_add=True)
+    #: When they left. Kept while they wait to be let in again, so on a ``waiting``
+    #: row it says that they had been admitted before.
     left_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

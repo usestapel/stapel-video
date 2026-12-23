@@ -114,9 +114,11 @@ def presence_events():
 def _background_work_runs_inline(monkeypatch):
     """A thread has a database connection of its own and would not see the
     test's transaction. The tests about the thread put the real one back."""
+    from stapel_video import webhook_health
     from stapel_video.calls import media_room
 
     monkeypatch.setattr(media_room, "_start", lambda work: work())
+    monkeypatch.setattr(webhook_health, "_later", lambda seconds, work: None)
 
 
 @pytest.fixture(autouse=True)

@@ -218,11 +218,36 @@ def test_rejected_webhooks_name_the_likely_cause(client, user):
     assert "not from the media server" in message
 
 
+def test_a_rejection_right_after_another_is_written_when_its_turn_comes(
+    monkeypatch, clock
+):
+    """Held back in memory it would be missing from the alarm for good."""
+    due = []
+    monkeypatch.setattr(
+        webhook_health, "_later", lambda seconds, work: due.append((seconds, work))
+    )
+    webhook_health.record_rejected()
+    assert WebhookHealth.objects.get().rejected_count == 1 and due == []
+    clock[0] += 4
+    for _ in range(3):
+        webhook_health.record_rejected()
+    ((seconds, flush),) = due  # one write, however many are waiting
+    assert seconds == pytest.approx(6)
+    WebhookHealth.objects.update(last_rejected_at=None)
+    clock[0] += 6
+    flush()
+    row = WebhookHealth.objects.get()
+    assert row.rejected_count == 4 and row.last_rejected_at
+    clock[0] += 1
+    webhook_health.record_rejected()
+    assert len(due) == 2  # and the next one waits its turn again
+
+
 def test_no_webhook_at_all_points_at_the_address(user):
     _grant(user)
     _shift(minutes=11)
     message = webhook_health.silence().message
-    assert "none was rejected either" in message and "address" in message
+    assert "No rejected one is on record" in message and "address" in message
     assert "LIVEKIT_API_SECRET" not in message
 
 

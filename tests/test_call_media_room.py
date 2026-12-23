@@ -459,3 +459,47 @@ def test_livekit_deletes_a_room_or_finds_it_gone(livekit, status):
 def test_livekit_reports_a_deletion_that_failed(livekit, requests):
     with pytest.raises(VideoProviderError):
         livekit(requests).delete_room("call-1")
+
+
+def test_a_deletion_that_finishes_after_a_rejoin_does_not_hide_the_room(
+    answered, user, monkeypatch, committed
+):
+    """The room was deleted, an old token re-opened it, and only then did the
+    deletion report back."""
+    from threading import BoundedSemaphore
+
+    services.hangup_call(answered, user)
+    none_free = BoundedSemaphore(1)
+    none_free.acquire()
+
+    def _delete(self, room):
+        FakeProvider.deletions.append(room)
+        if len(FakeProvider.deletions) == 1:
+            monkeypatch.setattr(media_room, "_slots", none_free)
+            with committed():
+                media_room.close_if_rejoined(
+                    {"event": "participant_joined", "room": {"name": room}}
+                )
+
+    monkeypatch.setattr(FakeProvider, "delete_room", _delete)
+    media_room.close_media_room(answered)
+    answered.refresh_from_db()
+    assert answered.media_closed_at is None
+    assert sweep_calls()["rooms_deleted"] == 1
+    answered.refresh_from_db()
+    assert answered.media_closed_at is not None
+    assert len(FakeProvider.deletions) == 2
+
+
+def test_somebody_on_a_phone_is_the_other_person(answered, user):
+    """A SIP dial-in is in the call; a recorder is not."""
+    _age(answered, minutes=5)
+    present = {"identity": f"{user.pk}_tab", "kind": "standard"}
+    FakeProvider.live = {answered.room_name: [
+        present, {"identity": "sip_15550100", "kind": "sip"},
+    ]}
+    assert sweep_calls()["reconciled"] == 0
+    FakeProvider.live = {answered.room_name: [
+        present, {"identity": "EG_1", "kind": "egress"},
+    ]}
+    assert sweep_calls()["reconciled"] == 1

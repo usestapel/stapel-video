@@ -11,8 +11,8 @@ entry: every worker has to see it, and a per-process cache is a common default.
 An accepted webhook costs one read by primary key, and a write only when it
 answers a waiting grant or the row is a few seconds old. Anybody can post a
 rejected one, so those are counted in memory and written at most once in ten seconds
-and process; what a process had not written when it stopped is missing from the
-count. Everything is written after the surrounding transaction commits,
+and process: the first at once, those that follow when the ten seconds are over. What
+a process had not written when it stopped is missing. Everything is written after the surrounding transaction commits,
 and a failure is logged and never reaches the webhook or the join. A webhook
 whose handler rolled its transaction back is therefore not counted as accepted.
 
@@ -25,10 +25,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
-from threading import Lock
+from threading import Lock, Timer
 from time import monotonic
 
-from django.db import transaction
+from django.db import connections, transaction
 from django.db.models import F
 from django.utils import timezone
 
@@ -40,8 +40,9 @@ _REFRESH = timedelta(seconds=5)
 #: Seconds between two writes of this process about rejected webhooks.
 _REJECTED_EVERY = 10
 _rejected_lock = Lock()
-#: Rejected and not written yet, and when this process last tried to write.
-_rejected, _rejected_tried = 0, None
+#: Rejected and not written yet, when this process last tried to write, and whether
+#: the next write is scheduled.
+_rejected, _rejected_tried, _flush_due = 0, None, False
 
 #: When this process last logged a silence (:func:`log_silence`).
 _last_logged = None
@@ -102,32 +103,73 @@ def record_accepted() -> None:
 def record_rejected() -> None:
     """A webhook arrived and was refused: a bad signature or a malformed body."""
     def _record():
-        global _rejected, _rejected_tried
+        global _rejected, _flush_due
 
         with _rejected_lock:
             _rejected += 1
-            now = monotonic()
-            if _rejected_tried is not None and now - _rejected_tried < _REJECTED_EVERY:
-                return
-            count, _rejected, _rejected_tried = _rejected, 0, now
+            since = _rejected_tried
+            wait = 0 if since is None else since + _REJECTED_EVERY - monotonic()
+            if wait > 0:
+                if _flush_due:
+                    return
+                _flush_due = True
+        if wait <= 0:
+            _write_rejected()
+            return
         try:
-            _row()
-            _write(
-                last_rejected_at=timezone.now(),
-                rejected_count=F("rejected_count") + count,
-            )
-        except Exception:
-            with _rejected_lock:
-                _rejected += count
-            raise
+            _later(wait, _flush)
+        except RuntimeError:  # no thread to be had; the next rejection writes
+            _flush_due = False
 
     _after_commit(_record)
 
 
-def _forget_rejections() -> None:
+def _write_rejected() -> None:
     global _rejected, _rejected_tried
 
-    _rejected, _rejected_tried = 0, None
+    with _rejected_lock:
+        count, _rejected, _rejected_tried = _rejected, 0, monotonic()
+    if not count:
+        return
+    try:
+        _row()
+        _write(
+            last_rejected_at=timezone.now(),
+            rejected_count=F("rejected_count") + count,
+        )
+    except Exception:
+        with _rejected_lock:
+            _rejected += count
+        raise
+
+
+def _flush() -> None:
+    """Write what was rejected since the last write, when its time has come."""
+    global _flush_due
+
+    _flush_due = False
+    try:
+        _write_rejected()
+    except Exception:
+        logger.warning("video: webhook bookkeeping failed", exc_info=True)
+
+
+def _later(seconds: float, work) -> None:
+    def _run():
+        try:
+            work()
+        finally:
+            connections.close_all()  # this thread's own
+
+    timer = Timer(seconds, _run)
+    timer.daemon = True
+    timer.start()
+
+
+def _forget_rejections() -> None:
+    global _rejected, _rejected_tried, _flush_due
+
+    _rejected, _rejected_tried, _flush_due = 0, None, False
 
 
 def record_grant() -> None:
@@ -188,8 +230,8 @@ def silence() -> Silence | None:
         )
     else:
         message += (
-            " Since then none was rejected either, so nothing arrives: check the "
-            "webhook address in the media server's configuration."
+            " No rejected one is on record since then, so probably nothing arrives: "
+            "check the webhook address in the media server's configuration."
         )
     if video_settings.MEDIA_BOUNDARY == "webhook":
         return Silence("error", message + (

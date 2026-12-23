@@ -416,6 +416,12 @@ stapel-notifications 0.32.0; with an older one leave out `CATEGORIES`, `category
 `inbox`. Merge the entries into the dicts the host already has. The variables above
 are what the copy of the two pushes can use.
 
+**`caller_name` can be empty**, and the copy has to read well then ("Incoming call"
+rather than a sentence that starts with the name). What people are called, here, in the lobby's `user_name` and on
+the media token, is `get_full_name()` of the host's user model, which is the seam for
+another source of names. Where it gives nothing, an e-mail address or the bare user id,
+the name is `""`. `caller_id` stays in the variables for the client; it is not text.
+
 **Known gap:** a push already delivered cannot be withdrawn, because
 stapel-notifications has no cancel, and its push channel forwards a fixed set
 of keys, so `call_id` and `expires_at` reach templates and not the device's
@@ -426,7 +432,8 @@ of keys, so `call_id` and `expires_at` reach templates and not the device's
 A finished call writes one system line into its thread through this Function
 (`chat.post_system_message`). The body is a marker with its one argument —
 `video.call.ended:188`, `video.call.missed`, `video.call.declined` — not
-rendered text: a rendered string freezes one language and one duration format
+rendered text. A call that ended before it was answered is `missed`, whoever gave up,
+as in the `call.missed` notification; `ended` is always a call that was answered. A rendered string freezes one language and one duration format
 into a row that outlives both. Empty turns the line off. Failure is logged and
 never raised: by the time it runs the call is over and the `Call` row is the
 truth.
@@ -575,6 +582,7 @@ nginx, with `http_auth_request_module`:
 
 ```nginx
 location /rtc {
+    limit_except GET { deny all; }        # a token in a form body is not checked
     auth_request /_media_admission;
     proxy_pass http://127.0.0.1:7880;
     proxy_http_version 1.1;
@@ -593,6 +601,7 @@ location = /_media_admission {
     proxy_set_header X-Forwarded-Proto $scheme;     # or a redirect to https answers
     proxy_set_header X-Original-URI $request_uri;
     proxy_set_header X-Original-Authorization $http_authorization;
+    proxy_set_header X-Original-Method $request_method;
     proxy_set_header Authorization "";
 }
 ```
@@ -610,6 +619,13 @@ location = /_media_admission {
   `--limit-request-field_size` (8190) and uWSGI `buffer-size` (4096 for all headers,
   usually too small). A header over the limit is refused by the server in front of
   Django, so the client sees a 500 and this package logs nothing.
+
+- **Only GET may pass.** On any other method the media server also reads a token from
+  the form body, which the subrequest does not carry. `limit_except` refuses those, and
+  the endpoint refuses them with a 403 when `X-Original-Method` names one.
+- A rate limit on this path (`limit_req`) has to key on the real client address, not on
+  that of a load balancer in front. Many people share one address behind a NAT, so allow
+  a burst of the people expected there times the two requests of one connection attempt.
 
 This fragment was not verified against a real proxy; the commands below are how to
 do that.
@@ -669,7 +685,16 @@ the caller, and the callee once they accepted; in a room, a participant who is
 `admitted` or `left`. `waiting` and `denied` are refused, and so is, by the proxy
 check, a room name this module does not know. `left` is let in because the row is
 one per person while tabs are many, and a token exists only for somebody who was
-admitted.
+admitted. For the same reason somebody who left and waits to be let in again
+(`waiting` with `left_at` set) is let in with the token they hold: a knock from a
+second device takes nothing from the first.
+
+**Turning down a knock** (`deny`) keeps the person out: the row becomes `denied`, a
+token they still hold is refused, and a join is too, until the denial is taken back
+(`services.clear_denials`, see below). If they were let in before and another device of
+theirs is in the room by the presence meter, that device stays and the row goes back to
+`left`; `remove_participant` takes both away. A refusal that lands while a person's only
+device is reconnecting keeps them out the same way.
 
 **A host with its own rooms must set `MEDIA_ADMISSION_RESOLVER` before it turns
 `proxy` or `webhook` on.**
@@ -706,8 +731,8 @@ connection that is open stays, but reconnecting with that token is refused, and
 under `webhook` removed. The client asks for a new token after signing in (`/join`,
 or `/calls/{id}/token`).
 
-**The media server's own participants** (egress, ingress, SIP, agents) are never
-judged, on either path. They are told apart by the token's signed kind and grant,
+**Participants without a join token** (egress, ingress, agents, and people who dial
+in over SIP) are never judged, on either path. They are told apart by the token's signed kind and grant,
 not by their name; the `webhook` line also leaves alone a participant whose kind
 the provider does not report.
 
@@ -732,7 +757,8 @@ asked): with another connection there, the person was never gone and is let in.
 depend on them, and nothing fails when they stop. The time of the last accepted
 webhook and the number of rejected ones are recorded
 (`stapel_video.webhook_health`, one database row, so all workers see it).
-(The number is approximate: each process writes it at most once in ten seconds.) When a
+(The number is approximate, and a rejection can take ten seconds to show: each process
+writes at most once in that time.) When a
 media token was handed out `WEBHOOK_SILENCE_MINUTES` (10) ago and no webhook has
 been accepted since, that is a warning, and an error with `MEDIA_BOUNDARY=webhook`:
 the `video_webhooks` check on `/api/health/` reads `error` (the status stays 200),
@@ -741,7 +767,7 @@ not a Django system check, because an error there would block `migrate`.
 `manage.py video_webhook_status --wait 60` proves that one arrives: start it, join
 a room, and it succeeds on the first accepted webhook.
 Anybody can post to the address, so a rejected request proves nothing about the key;
-the message says whether any were seen.
+the message says whether any are on record.
 
 A host that receives provider webhooks in its own view calls
 `stapel_video.admission.enforce_on_join(parsed)`,
@@ -989,13 +1015,17 @@ claiming those types would mint a receipt for work nobody could have done.
 - `calls` — 1:1 calls the subject was in. A call is two people's record, so only
   the subject's side goes (`calls/parties.py`): their user reference and, for the
   caller, `caller_session` and `client_call_id`, for the callee `answered_session`.
-  A live call is ended first. A call with neither side left is deleted.
+  A live call is ended first. A call with neither side left is emptied (conversation
+  and scope too) and deleted once its media room is: until the media server confirms
+  that, the row is all that says the room is there, and the call sweep needs it. It
+  names nobody, and no export or erasure finds it.
 
 **What the other party keeps** is the call's id, room name, conversation
 (`thread_key`), scope, media, state, end reason, the three timestamps and their own
 session id. The API answers `""` for the erased party's id, and the other party's
 export says `deleted user`. Deleting the user row without an erasure does the same
-(a `pre_delete` receiver, `calls.parties.forget_deleted_user`; raw SQL and
+(a `pre_delete` receiver, `calls.parties.forget_deleted_user`, also for a proxy of
+the user model; raw SQL and
 `_raw_delete` pass it by). What other services hold is theirs to erase: the thread
 line in the conversation and a `call.missed` already delivered with a name in it.
 

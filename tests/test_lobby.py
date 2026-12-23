@@ -75,3 +75,39 @@ def test_admit_unknown_participant_404(api_client, user, other_user):
     )
     assert resp.status_code == 404
     assert resp.data["localizable_error"] == "error.404.video_participant_not_found"
+
+
+# ── What people are called ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("full_name, shown", [
+    ("", ""), ("Ada Lovelace", "Ada Lovelace"), ("alice@example.com", ""), ("{pk}", ""),
+])
+def test_a_name_is_never_an_address_or_an_id(user, other_user, monkeypatch, full_name, shown):
+    """In the lobby frame, the media token and both pushes; a person without a name
+    has none."""
+    from stapel_video import services
+    from stapel_video.calls.models import Call
+    from stapel_video.calls.notify import _variables
+    from stapel_video.calls.services import _mint
+    from stapel_video.models import Room, RoomParticipant
+    from stapel_video.tests.fakeprovider import FakeProvider
+
+    monkeypatch.setattr(
+        type(user), "get_full_name", lambda self: full_name.format(pk=self.pk)
+    )
+    frames = []
+    monkeypatch.setattr(
+        services, "notify_lobby", lambda code, type, payload: frames.append(payload)
+    )
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    row = RoomParticipant.objects.create(room=room, user=user)
+    services._wait(room, row, user)
+    services._mint_token(room, user)
+    call = Call.objects.create(caller=user, callee=other_user, room_name="call-1")
+    _mint(call, user, None)
+    pushes = [_variables(type, call) for type in ("call.incoming", "call.missed")]
+    assert [push["caller_name"] for push in pushes] == [shown] * 2
+    assert frames[0]["user_name"] == shown
+    assert FakeProvider.mints[0][2] == FakeProvider.call_mints[0][2] == shown
+    assert user.email not in str([pushes, frames, FakeProvider.mints, FakeProvider.call_mints])

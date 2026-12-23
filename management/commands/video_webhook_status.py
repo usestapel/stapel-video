@@ -41,7 +41,8 @@ class Command(BaseCommand):
                 f"No webhook was accepted within {options['wait']:g} s. " + (
                     "Something was rejected meanwhile: if the media server sent it, "
                     "the API key or secret differs." if rejected else
-                    "None was seen to be rejected either: check the address."
+                    "No rejected one is on record (that can take ten seconds): check "
+                    "the address."
                 )
             )
         problem = webhook_health.silence()

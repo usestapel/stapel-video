@@ -54,8 +54,9 @@ class MediaGrant:
         user_id: The person, or None for a token that does not state one: minted
             before 0.16.0, or its metadata was overwritten since. Compare with
             :meth:`belongs_to`, which serves both.
-        kind: ``standard`` for a person's connection; ``egress``, ``ingress``,
-            ``sip``, ``agent`` or another name for the media server's own.
+        kind: ``standard`` for a connection made with a join token; ``egress``,
+            ``ingress``, ``agent``, ``sip`` (a person on a phone) or another name
+            for one the media server let in itself.
     """
 
     room: str
@@ -82,19 +83,22 @@ class MediaGrant:
         return _connection_of(self.identity, self.user_id)
 
 
-#: The ``kind`` of a person's own connection. Every other kind (egress, ingress,
-#: sip, agent) is a participant the media server or the host's backend put there.
+#: The ``kind`` of a connection made with a join token. Only these are judged by the
+#: media boundary: the media server or the host's backend let the others in.
 STANDARD = "standard"
 
+#: The kinds nobody is behind. Everything else is somebody: a ``sip`` participant
+#: is a person on a phone.
+NOT_PEOPLE = ("egress", "ingress", "agent")
 
-def is_person(participant: dict | None, *, unknown: bool = True) -> bool:
-    """Is this participant of a webhook or a roster somebody's own connection?
 
-    ``unknown`` is the answer where the provider does not report a kind: such a
-    provider reports people, but nobody is removed on that assumption.
+def is_person(participant: dict | None) -> bool:
+    """Is there somebody behind this participant of a webhook or a roster?
+
+    Decides who is metered and whose leaving can end a call. A provider that does
+    not report a kind reports people.
     """
-    kind = (participant or {}).get("kind")
-    return unknown if kind is None else kind == STANDARD
+    return (participant or {}).get("kind") not in NOT_PEOPLE
 
 
 def may_name_a_longer_id(identity: str, known: int) -> bool:
@@ -493,8 +497,9 @@ class VideoProvider(ABC):
         decomposition: only the provider knows where it stashed the value, so
         only the provider can hand it back.
 
-        ``participant["kind"]`` tells a person's connection (``standard``) from
-        the media server's own (``egress``, ``ingress``, ``sip``, ``agent``, …),
+        ``participant["kind"]`` tells a connection made with a join token
+        (``standard``) and a person on a phone (``sip``) from the media server's own
+        participants (``egress``, ``ingress``, ``agent``),
         and ``participant["stated_user_id"]`` is the user id read from the
         metadata (:func:`stated_user`). ``None``, or an absent key, means "not
         known": the ``webhook`` media boundary never removes a participant whose

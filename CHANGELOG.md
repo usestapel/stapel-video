@@ -86,7 +86,8 @@ All of these apply at default settings.
 - **Erasing an account anonymizes its 1:1 calls.** Before: deleting the user deleted
   the calls, for the other party as well; now: the erased side is emptied and the
   other party keeps the call, with `""` for the erased party's id. A live call ends
-  first, and a call with neither side left is deleted. Presence spans lose
+  first, and a call with neither side left is deleted as soon as its media room is;
+  until then an empty row stays for the call sweep. Presence spans lose
   the connection id as well as the user id.
 - **Deleting a user row** ends their live call and runs the same anonymization.
 - **An empty field is `null` in the personal data export.** Before: the string
@@ -94,10 +95,22 @@ All of these apply at default settings.
 - **Recorders, agents and other participants of the media server are not people.**
   Before: one that left ended the call, and each had a presence span; now: they end
   nothing, are not metered, and an open span of theirs is closed by the next presence
-  sweep. A SIP dial-in is one of them.
+  sweep. Somebody who dials in over SIP is a person and counts as before.
+- **A name is never an e-mail address or a user id.** Before: `caller_name` in the
+  pushes, `user_name` in the lobby and the name on a media token fell back to them; now:
+  they are `""` for a user whose `get_full_name()` gives no name. Check that the texts of
+  `call.incoming` and `call.missed`, and the client's tiles, read well without one.
+- **A call that ended before it was answered is `video.call.missed` in the thread.**
+  Before: `video.call.ended:0` when the caller gave up; now: the line agrees with the
+  `call.missed` notification.
+- **Declining a second device does not shut out the first.** Before: a person who had
+  left and knocked again was `denied`, also with another device still in the room; now:
+  they are `left` again if the presence meter has them in the room, and `denied`
+  otherwise. `services.remove_participant` keeps them out in both cases.
 - **A refused person no longer reads the room.** Before: any row let them list its
   participants and open the lobby socket; now: a `denied` row does not. A socket that
-  is already open still gets the verdict.
+  is already open still gets the verdict. Somebody refused who never was in the room is
+  not listed.
 - **`user.merged` moves the guest's calls** to the surviving account; they were
   deleted with the guest. A guest who was refused in a room leaves the survivor
   refused there; before, the survivor's own row stood.
@@ -121,7 +134,9 @@ All of these apply at default settings.
   until it expires.
 - Erasing the host of a room deletes the room and its denials. The proxy check still
   refuses everybody there; the webhook line leaves the unknown room alone.
-- The number of rejected webhooks is approximate.
+- The number of rejected webhooks is approximate, and one can take ten seconds to show.
+- Once both accounts of a call are gone and its media room is deleted, the call has no
+  row. A later join with an old token is then refused by the proxy check only.
 - Where user ids are free text containing `_`, a valid token minted by 0.15.0 whose
   session id contains `_` too may get no verdict (503) until it expires.
 - After `user.merged`, a media token minted for the absorbed account is refused on a
@@ -136,7 +151,8 @@ All of these apply at default settings.
 
 - `GET /video/api/v1/media/admission`: whether the holder of a media token may
   open a connection now, for a reverse proxy to ask before each one. 204, 403, or
-  503 when there is no verdict.
+  503 when there is no verdict. Any method but GET is refused, also of the original
+  request where the proxy forwards it as `X-Original-Method`.
 - `MEDIA_BOUNDARY` (empty): what refuses somebody who still holds a media token
   after a removal or the end of a call: `proxy`, `webhook` or `accepted_none`.
   `stapel_video.W011` while undeclared, `I001` for `accepted_none`, `E012` for an

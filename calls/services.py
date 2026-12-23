@@ -724,9 +724,8 @@ def hangup_call(call: Call, user) -> Call:
     """Either party ends it, from either live state, at once.
 
     A caller hanging up while it still rings is an ``ended`` call with a zero
-    duration, not a ``missed`` one: somebody was there and stopped waiting,
-    which is a different fact from nobody answering, and the thread line says
-    so. The callee is told either way: the end frame closes a ringing screen,
+    duration, not a ``missed`` one: somebody was there and stopped waiting. For
+    the callee it is a missed call, and so says the thread line. The callee is told either way: the end frame closes a ringing screen,
     and the ``call.missed`` notification reaches the devices that have none.
 
     Hanging up a call that is already over returns it as it stands.

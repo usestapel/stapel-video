@@ -195,9 +195,26 @@ def handle_user_merged(event):
         # transaction and before the first write, so the "not yet" path below
         # can never leave half the rows moved.
         try:
-            guest_admissions = list(RoomParticipant.objects.filter(
-                user_id=from_user_id
-            ).select_related("room"))
+            # One spelling of each id, the one the rows are compared in.
+            key = get_user_model()._meta.pk
+            from_user_id = str(key.to_python(from_user_id))
+            into_user_id = str(key.to_python(into_user_id))
+            if from_user_id == into_user_id:
+                return
+            # Locked, so that a removal lands either before this read or after
+            # the commit, and stands in both cases.
+            admissions = list(
+                RoomParticipant.objects.select_for_update(of=("self",))
+                .filter(user_id__in=(from_user_id, into_user_id))
+                .select_related("room").order_by("pk")
+            )
+            guest_admissions = [
+                row for row in admissions if str(row.user_id) == from_user_id
+            ]
+            survivors_own = {
+                row.room_id: row for row in admissions
+                if str(row.user_id) == into_user_id
+            }
             has_calls = Call.objects.filter(
                 Q(caller_id=from_user_id) | Q(callee_id=from_user_id)
             ).exists()
@@ -206,11 +223,6 @@ def handle_user_merged(event):
             # malformed *into* id must not escape as a poison pill either.
             survivor_exists = (
                 get_user_model().objects.filter(pk=into_user_id).exists()
-            )
-            survivor_room_ids = set(
-                RoomParticipant.objects.filter(user_id=into_user_id).values_list(
-                    "room_id", flat=True
-                )
             )
         except (ValidationError, ValueError, TypeError):
             logger.warning("user.merged with unusable user ids: %s", event.event_id)
@@ -240,17 +252,17 @@ def handle_user_merged(event):
         moved_admissions = 0
         dropped_admissions = 0
         for admission in guest_admissions:
-            if admission.room_id in survivor_room_ids:
+            own = survivors_own.get(admission.room_id)
+            if own is not None:
                 # The survivor already has a row in this room: theirs stays,
                 # with its status, role and joined_at. Reassigning would
                 # violate video_participant_uniq. A refusal is kept from either.
-                kept = RoomParticipant.objects.filter(
-                    room_id=admission.room_id, user_id=into_user_id
-                )
+                kept = RoomParticipant.objects.filter(pk=own.pk)
                 host = str(admission.room.created_by_id)
                 if host == str(from_user_id):
-                    kept.update(
-                        status=ParticipantStatus.ADMITTED, role=ParticipantRole.HOST
+                    kept.update(role=ParticipantRole.HOST)
+                    kept.filter(status=own.status).update(
+                        status=ParticipantStatus.ADMITTED
                     )
                 elif (
                     admission.status == ParticipantStatus.DENIED
@@ -260,15 +272,17 @@ def handle_user_merged(event):
                 admission.delete()
                 dropped_admissions += 1
                 continue
-            admission.user_id = into_user_id
+            moved = RoomParticipant.objects.filter(pk=admission.pk)
+            moved.update(user_id=into_user_id)
             if str(admission.room.created_by_id) in (
                 str(from_user_id), str(into_user_id)
             ):
-                admission.role = ParticipantRole.HOST
+                moved.update(role=ParticipantRole.HOST)
                 if admission.status == ParticipantStatus.DENIED:
-                    admission.status = ParticipantStatus.ADMITTED
-            admission.save(update_fields=["user", "role", "status"])
-            survivor_room_ids.add(admission.room_id)
+                    # The refusal that was read, not one stored since.
+                    moved.filter(status=ParticipantStatus.DENIED).update(
+                        status=ParticipantStatus.ADMITTED
+                    )
             moved_admissions += 1
 
         moved_rooms = Room.objects.filter(created_by_id=from_user_id).update(

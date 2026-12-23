@@ -420,11 +420,19 @@ def test_a_missed_call_is_never_gated_on_presence(
 
 
 def test_the_thread_line_is_a_marker_with_its_one_argument():
+    from datetime import timedelta
+
+    from django.utils import timezone
+
     from stapel_video.calls.thread import call_body
 
-    call = Call(state=CallState.ENDED)
-    call.answered_at = None
-    assert call_body(call) == "video.call.ended:0"
+    then = timezone.now()
+    talked = Call(
+        state=CallState.ENDED, answered_at=then, ended_at=then + timedelta(seconds=188)
+    )
+    assert call_body(talked) == "video.call.ended:188"
+    # Given up while it rang: the callee is notified of a missed call.
+    assert call_body(Call(state=CallState.ENDED)) == "video.call.missed"
     assert call_body(Call(state=CallState.MISSED)) == "video.call.missed"
     assert call_body(Call(state=CallState.DECLINED)) == "video.call.declined"
     # A call that never rang gets no line: the callee was never told it

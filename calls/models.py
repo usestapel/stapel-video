@@ -150,7 +150,8 @@ class Call(models.Model):
     hangs off and this module never resolves, parses or joins on it. The two
     parties ARE FKs, because they are ``settings.AUTH_USER_MODEL`` — the one
     model this library is allowed to point at. Either is NULL once that person's
-    account was erased; the call stays, for the other one.
+    account was erased; the call stays, for the other one. With both NULL it is
+    only the name of a media room that is still to be deleted, and then goes.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -236,7 +237,9 @@ class Call(models.Model):
     #: When the media room of a finished call was deleted. NULL on a finished
     #: call means it was not yet, and the call sweep tries again.
     media_closed_at = models.DateTimeField(null=True, blank=True)
-    #: Not before this moment, after a deletion that failed.
+    #: Not before this moment: when a deletion failed, some time ahead; when
+    #: somebody joined the finished call's room, that moment. A deletion that was
+    #: running while this changed records no result.
     media_retry_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

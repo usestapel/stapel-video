@@ -234,7 +234,7 @@
     },
     "deny_participant": {
       "kind": "gate_function",
-      "intent": "The host's no, and it is sticky: a denied guest's re-join stays denied rather than returning to the lobby, and lobby.denied goes out to the room group. Call it instead of deleting the participant row — a deleted row comes back as a fresh WAITING arrival on the next join, which is a knock the host has to answer again."
+      "intent": "The host's no, and it is sticky: a denied guest's re-join stays denied rather than returning to the lobby, and lobby.denied goes out to the room group. Somebody admitted before who has another device in the room goes back to 'left' instead and that device stays; remove_participant takes both away. Call it instead of deleting the participant row — a deleted row comes back as a fresh WAITING arrival on the next join, which is a knock the host has to answer again."
     },
     "start_egress": {
       "kind": "factory",

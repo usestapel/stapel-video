@@ -7,6 +7,9 @@ caused it waits for the media server. A failure is logged,
 ``Call.media_closed_at`` stays NULL and the call sweep asks again. Calls that the
 sweep itself ends have their rooms deleted by it.
 
+The row says which room is still there, so it outlives both parties' accounts and
+goes once the deletion is confirmed (:func:`let_go`).
+
 Deleting disconnects; it revokes no token, and a join re-creates the room. A
 reported join into a finished call's room therefore deletes it once more.
 Refusing the join beforehand is the media boundary's job
@@ -23,10 +26,11 @@ from threading import BoundedSemaphore, Thread
 from time import monotonic
 
 from django.db import connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from ..providers import VideoProvider, get_video_provider
-from .models import TERMINAL_STATES, Call
+from .models import PARTY_COLUMNS, TERMINAL_STATES, Call
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +46,10 @@ SWEEP_SECONDS = 10
 RETRY_AFTER = (timedelta(seconds=30), timedelta(minutes=10))
 
 #: Deletions this process runs at once. One more is left to the sweep.
-_slots = BoundedSemaphore(4)
+AT_ONCE = 4
+_slots = BoundedSemaphore(AT_ONCE)
+#: Calls neither party is left in.
+_ABANDONED = Q(caller__isnull=True, callee__isnull=True)
 _in_sweep: ContextVar = ContextVar("stapel_video_call_sweep", default=False)
 
 
@@ -51,6 +58,29 @@ def _delete_room_of(provider):
     if getattr(type(provider), "delete_room", None) in (None, VideoProvider.delete_room):
         return None
     return provider.delete_room
+
+
+def let_go(calls) -> None:
+    """Both parties are gone from these finished calls: empty the rows, and delete
+    them once their media room is. *calls* must not select by what is emptied.
+
+    What stays until then is the room's name, the state and the times. Where the
+    provider cannot delete rooms there is nothing to wait for.
+    """
+    calls.update(
+        thread_key="", scope_key="",
+        **{name: None for party in PARTY_COLUMNS.items() for name in (party[0], *party[1])},
+    )
+    try:
+        waits = _delete_room_of(get_video_provider()) is not None
+    except Exception:  # an unusable provider confirms nothing
+        waits = True
+    if waits:
+        calls.filter(media_closed_at__isnull=False).delete()
+        for call in calls.filter(media_closed_at__isnull=True)[:AT_ONCE]:
+            close_after_commit(call)
+    else:
+        calls.delete()
 
 
 def close_after_commit(call: Call) -> None:
@@ -105,8 +135,19 @@ def _start(work) -> None:
 def close_media_room(call: Call) -> bool:
     """Delete the room of a finished call. Returns whether it is gone.
 
-    Deleting twice is harmless: a room that does not exist counts as deleted.
+    Deleting twice is harmless: a room that does not exist counts as deleted. A
+    result is recorded only if nobody was reported to have joined since the
+    deletion began (:func:`close_if_rejoined`): that room is open again.
     """
+    row = Call.objects.filter(pk=call.pk)
+    media_retry_at = row.filter(media_closed_at__isnull=True).values_list(
+        "media_retry_at", flat=True
+    )[:1]
+    if not media_retry_at:
+        return True  # recorded by somebody else meanwhile
+    unchanged = row.filter(
+        media_closed_at__isnull=True, media_retry_at=media_retry_at[0]
+    )
     provider = get_video_provider()
     delete_room = _delete_room_of(provider)
     if delete_room is None:
@@ -125,13 +166,12 @@ def close_media_room(call: Call) -> bool:
         now = timezone.now()
         shortest, longest = RETRY_AFTER
         over_for = now - (call.ended_at or now)
-        Call.objects.filter(pk=call.pk).update(
+        unchanged.update(
             media_retry_at=now + min(max(over_for, shortest), longest)
         )
         return False
-    Call.objects.filter(pk=call.pk, media_closed_at__isnull=True).update(
-        media_closed_at=timezone.now()
-    )
+    if unchanged.update(media_closed_at=timezone.now()):
+        row.filter(_ABANDONED, media_closed_at__isnull=False).delete()
     return True
 
 
@@ -151,8 +191,11 @@ def close_if_rejoined(parsed: dict) -> None:
     ).first() if room_name else None
     if call is None:
         return
-    # NULL again, so that the sweep retries if the deletion fails now.
-    Call.objects.filter(pk=call.pk).update(media_closed_at=None, media_retry_at=None)
+    # Not closed any more, so that the sweep retries if the deletion fails now. The
+    # new moment voids the result of a deletion that is still running.
+    Call.objects.filter(pk=call.pk).update(
+        media_closed_at=None, media_retry_at=timezone.now()
+    )
     close_after_commit(call)
 
 
@@ -160,9 +203,10 @@ def sweep_media_rooms(now) -> int:
     """Delete the rooms that finished calls left behind. Returns how many.
 
     Looks back as far as a token for the longest call can reach, and at least a
-    day. Bounded, because the next sweep waits for it: ``SWEEP_ATTEMPTS`` rooms,
-    ``SWEEP_FAILURES`` failures, ``SWEEP_SECONDS`` seconds. A room that failed is
-    left alone for ``RETRY_AFTER``.
+    day; a call neither party is left in waits for as long as it takes. Bounded,
+    because the next sweep waits for it: ``SWEEP_ATTEMPTS`` rooms, ``SWEEP_FAILURES``
+    failures, ``SWEEP_SECONDS`` seconds. A room that failed is left alone for
+    ``RETRY_AFTER``.
     """
     from ..conf import video_settings
 
@@ -173,8 +217,8 @@ def sweep_media_rooms(now) -> int:
         + int(video_settings.CALL_TOKEN_TTL_SECONDS or 3600)
     ))
     left_behind = Call.objects.filter(
+        Q(started_at__gte=now - max(reach, timedelta(days=1))) | _ABANDONED,
         state__in=TERMINAL_STATES, media_closed_at__isnull=True,
-        started_at__gte=now - max(reach, timedelta(days=1)),
     ).exclude(media_retry_at__gt=now).order_by("?")[:SWEEP_ATTEMPTS]
     deleted = failed = 0
     began = monotonic()
@@ -195,5 +239,6 @@ __all__ = [
     "close_if_rejoined",
     "close_media_room",
     "left_to_the_sweep",
+    "let_go",
     "sweep_media_rooms",
 ]

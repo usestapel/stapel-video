@@ -51,7 +51,7 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - decline_call — stapel_video.calls.services.decline_call
   The callee's no. Terminal and repeatable; it tells the caller and the callee's other devices and writes the thread line. A bare state write does none of it, and the screens keep ringing.
 - deny_participant — stapel_video.services.deny_participant
-  The host's no, and it is sticky: a denied guest's re-join stays denied rather than returning to the lobby, and lobby.denied goes out to the room group. Call it instead of deleting the participant row — a deleted row comes back as a fresh WAITING arrival on the next join, which is a knock the host has to answer again.
+  The host's no, and it is sticky: a denied guest's re-join stays denied rather than returning to the lobby, and lobby.denied goes out to the room group. Somebody admitted before who has another device in the room goes back to 'left' instead and that device stays; remove_participant takes both away. Call it instead of deleting the participant row — a deleted row comes back as a fresh WAITING arrival on the next join, which is a knock the host has to answer again.
 - enforce_on_join — stapel_video.admission.enforce_on_join
   Remove a refused participant when participant_joined is reported (MEDIA_BOUNDARY webhook or proxy). services.handle_webhook already calls it; a host that ends webhooks in its own view must.
 - expire_call — stapel_video.calls.services.expire_call

@@ -24,15 +24,17 @@ class VideoConfig(AppConfig):
             gdpr_registry.register(VideoGDPRProvider())
 
         # A host that deletes a user row directly: their live call ends, and a
-        # call neither party is left in goes, as in an erasure.
-        from django.conf import settings
-        from django.db.models.signals import pre_delete
+        # call neither party is left in goes, as in an erasure. Under whatever
+        # class the row was loaded, also one defined after this.
+        from django.apps import apps
+        from django.db.models.signals import class_prepared
 
-        from .calls.parties import forget_deleted_user
+        from .calls.parties import watch_user_model
 
-        pre_delete.connect(
-            forget_deleted_user, sender=settings.AUTH_USER_MODEL,
-            dispatch_uid="stapel_video.forget_deleted_user",
+        for model in apps.get_models():
+            watch_user_model(model)
+        class_prepared.connect(
+            watch_user_model, dispatch_uid="stapel_video.watch_user_model"
         )
 
         # Whether the media server's webhooks arrive, on /api/health/.

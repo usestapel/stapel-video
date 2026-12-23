@@ -26,7 +26,7 @@ import time
 from urllib.parse import parse_qsl
 
 from .providers import InvalidMediaToken, MediaGrant, get_video_provider
-from .providers.base import STANDARD, is_person, may_name_a_longer_id
+from .providers.base import STANDARD, may_name_a_longer_id
 from .strict import discard
 
 logger = logging.getLogger(__name__)
@@ -61,8 +61,9 @@ def admitted_by_rows(grant: MediaGrant) -> bool | None:
       they accepted.
     - A room: whoever was admitted, including somebody who left. Leaving is
       stored per person, so one tab closing says nothing about the other, and a
-      token exists only for a person who was let in. Waiting and denied people
-      are refused.
+      token exists only for a person who was let in. The same goes for somebody
+      who left and is waiting to be let in again: the knock of one device takes
+      nothing from the other. Other waiting people and denied ones are refused.
     - A name that is neither is refused. (The webhook line leaves such a room
       alone, see :func:`enforce_on_join`.)
 
@@ -109,8 +110,14 @@ def _room_entitled(room_name: str) -> dict | None:
     if room is None:
         return None
     may_enter = (ParticipantStatus.ADMITTED, ParticipantStatus.LEFT)
-    rows = RoomParticipant.objects.filter(room=room).values_list("user_id", "status")
-    return {user_id: status in may_enter for user_id, status in rows}
+    rows = RoomParticipant.objects.filter(room=room).values_list(
+        "user_id", "status", "left_at"
+    )
+    return {
+        user_id: status in may_enter
+        or (status == ParticipantStatus.WAITING and left_at is not None)
+        for user_id, status, left_at in rows
+    }
 
 
 def _all_entitled(grant: MediaGrant, entitled: dict) -> bool | None:
@@ -143,7 +150,7 @@ def verdict_for(grant: MediaGrant) -> bool | None:
     """
     from .conf import video_settings
 
-    # The media server's own participants have no row, and nothing here judges them.
+    # A recorder, an agent or a phone (SIP) has no row, and nothing here judges it.
     if grant.kind not in (STANDARD, None):
         return True
     try:
@@ -296,7 +303,7 @@ def enforce_on_join(parsed: dict) -> None:
         return
     room = str((parsed.get("room") or {}).get("name") or "")
     participant = parsed.get("participant") or {}
-    if not room or not is_person(participant, unknown=False):
+    if not room or participant.get("kind") != STANDARD:
         return
     grant = MediaGrant(
         room=room,

@@ -599,3 +599,64 @@ def test_a_key_that_cannot_contain_the_separator_is_never_ambiguous():
     from stapel_video.admission import _all_entitled
 
     assert _all_entitled(MediaGrant("r", "1_5_tab"), {1: True}) is True
+
+
+# ── What the media server would read elsewhere ─────────────────────────────
+
+
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete", "head", "options"])
+def test_any_other_method_is_refused(client, token, method):
+    """The media server reads a token from a form body, which is not seen here."""
+    asked = {"HTTP_X_ORIGINAL_URI": f"/rtc?access_token={token}"}
+    resp = getattr(client, method)(URL, **asked)
+    assert (resp.status_code, resp.content) == (REFUSE, b"")
+    assert _ask(
+        client, asked["HTTP_X_ORIGINAL_URI"], HTTP_X_ORIGINAL_METHOD=method.upper()
+    ) == REFUSE
+    assert _ask(
+        client, asked["HTTP_X_ORIGINAL_URI"], HTTP_X_ORIGINAL_METHOD="GET"
+    ) == ALLOW
+
+
+@pytest.mark.parametrize("algorithm", ["HS384", "HS512"])
+def test_another_algorithm_is_refused(client, token, algorithm):
+    claims = jwt.decode(token, options={"verify_signature": False})
+    again = {
+        name: jwt.encode(claims, SECRET, algorithm=name) for name in (algorithm, "HS256")
+    }
+    assert _present(client, again["HS256"]) == ALLOW
+    assert _present(client, again[algorithm]) == REFUSE
+
+
+def test_the_documented_proxy_passes_only_get():
+    from pathlib import Path
+
+    text = (Path(__file__).parent.parent / "MODULE.md").read_text()
+    signalling = text.split("location /rtc {")[1].split("\n}")[0]
+    assert "limit_except GET { deny all; }" in signalling
+    assert "X-Original-Method $request_method" in text
+
+
+# ── Rows of the version before ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("status, verdict", [
+    ("admitted", ALLOW), ("left", ALLOW), ("waiting", REFUSE), ("denied", REFUSE),
+])
+def test_a_room_row_of_the_version_before_is_judged_by_its_status(
+    client, room, other_user, status, verdict
+):
+    """It fills in none of the columns added since, and its tokens state no user."""
+    RoomParticipant.objects.create(room=room, user=other_user, status=status, left_at=None)
+    assert _present(client, _sign(sub=f"{other_user.pk}_tab")) == verdict
+
+
+def test_a_call_row_of_the_version_before_is_judged_by_its_state(client, user, other_user):
+    call = Call.objects.create(
+        caller=user, callee=other_user, room_name="call-1", state=CallState.ACCEPTED,
+        answered_at=dj_timezone.now(), caller_session=None, answered_session=None,
+        media_closed_at=None, media_retry_at=None,
+    )
+    grant = {"video": {"roomJoin": True, "room": call.room_name}}
+    for party in (user, other_user):
+        assert _present(client, _sign(sub=f"{party.pk}_tab", **grant)) == ALLOW

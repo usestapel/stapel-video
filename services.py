@@ -13,7 +13,10 @@ import logging
 import uuid as _uuid
 
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.utils import timezone
 
 from .models import (
@@ -38,9 +41,19 @@ logger = logging.getLogger(__name__)
 
 
 def _display_name(user) -> str:
+    """What to call this person in front of others, or "" if they gave no name.
+
+    ``get_full_name()`` of the host's user model is the seam. The name goes into
+    media tokens, lobby frames and pushes, so an e-mail address or the bare id is
+    never used for one, not even when that method falls back to it.
+    """
     getter = getattr(user, "get_full_name", None)
-    name = getter() if callable(getter) else ""
-    return name or getattr(user, "email", "") or str(getattr(user, "pk", user))
+    name = str((getter() if callable(getter) else "") or "").strip()
+    try:
+        validate_email(name)
+    except ValidationError:
+        return "" if name == str(getattr(user, "pk", "")) else name
+    return ""
 
 
 def _avatar(user) -> str:
@@ -130,8 +143,13 @@ def get_room(join_code: str) -> Room | None:
 
 
 def participants_queryset(room: Room):
-    """Base queryset for the (anchor-paginated) participants listing."""
-    return room.participants.select_related("user").all()
+    """Base queryset for the (anchor-paginated) participants listing.
+
+    Without the refusals stored for people who had no row (:func:`remove_participant`).
+    """
+    return room.participants.select_related("user").exclude(
+        status=ParticipantStatus.DENIED, left_at__lte=F("joined_at")
+    )
 
 
 # ── Join / admission ───────────────────────────────────────────────────────
@@ -228,6 +246,10 @@ def _rejoin(
     their connections is still in the call (:func:`_still_connected`). Every
     change is conditional on the status it was decided on, so a removal that
     lands meanwhile stands.
+
+    Somebody who left and has to knock keeps ``left_at``: they were let in before,
+    and a connection of theirs that is only interrupted may come back
+    (:mod:`stapel_video.admission`).
     """
     # DENIED is sticky for this room: honour the host's rejection.
     if participant.status == ParticipantStatus.DENIED:
@@ -239,9 +261,12 @@ def _rejoin(
     admit = _should_auto_admit(room, user, request) or (
         participant.status == ParticipantStatus.LEFT and _still_connected(room, user)
     )
+    left_at = participant.left_at
+    if participant.status == ParticipantStatus.LEFT:
+        left_at = left_at or timezone.now()
     if not _move(
         participant, ParticipantStatus.ADMITTED if admit else ParticipantStatus.WAITING,
-        left_at=None,
+        left_at=None if admit else left_at,
     ):
         participant.refresh_from_db()
         return _rejoin(room, participant, user, request, client_session_id)
@@ -269,7 +294,6 @@ def _still_connected(room: Room, user) -> bool:
     gone whose other browser is still in the call. The media server knows; where
     it cannot be asked, the presence meter's open spans answer.
     """
-    from .models import ParticipantSpan
     from .providers import MediaGrant, VideoProviderError
     from .providers.base import is_person
 
@@ -277,15 +301,23 @@ def _still_connected(room: Room, user) -> bool:
     try:
         roster = get_video_provider().list_participants(room_ref) or []
     except (NotImplementedError, ImportError, VideoProviderError):
-        return ParticipantSpan.objects.filter(
-            room_key=room_ref, user_id=str(user.pk), left_at__isnull=True
-        ).exists()
+        return _in_the_room_by_presence(room, user.pk)
     return any(
         is_person(row) and MediaGrant(
             room=room_ref, identity=row["identity"], user_id=row.get("stated_user_id")
         ).belongs_to(user.pk)
         for row in roster
     )
+
+
+def _in_the_room_by_presence(room: Room, user_id) -> bool:
+    """Has this person an open span in the room? Asks the database only."""
+    from .models import ParticipantSpan
+
+    return ParticipantSpan.objects.filter(
+        room_key=room.provider_room_ref or room.join_code, user_id=str(user_id),
+        left_at__isnull=True,
+    ).exists()
 
 
 def _wait(room: Room, participant: RoomParticipant, user) -> dict:
@@ -321,7 +353,9 @@ def admit_participant(room: Room, participant_id) -> RoomParticipant | None:
     token and pushes ``lobby.admitted`` to the group. Returns the participant,
     or None if no waiting participant matches."""
     participant = _waiting(room, participant_id)
-    if participant is None or not _move(participant, ParticipantStatus.ADMITTED):
+    if participant is None or not _move(
+        participant, ParticipantStatus.ADMITTED, left_at=None
+    ):
         return None
     token = _mint_token(room, participant.user)
     notify_lobby(
@@ -340,9 +374,22 @@ def admit_participant(room: Room, participant_id) -> RoomParticipant | None:
 
 
 def deny_participant(room: Room, participant_id) -> RoomParticipant | None:
-    """Deny a waiting participant (host-only). Pushes ``lobby.denied``."""
+    """Turn down a waiting participant (host-only). Pushes ``lobby.denied``.
+
+    The person is ``denied``, and the media token they may still hold is refused,
+    until :func:`clear_denials`. Except for somebody let in before who has another device
+    in the room by the presence meter: that admission is not what was turned down, so
+    they go back to ``left``. :func:`remove_participant` takes that one away too.
+    """
     participant = _waiting(room, participant_id)
-    if participant is None or not _move(participant, ParticipantStatus.DENIED):
+    if participant is None:
+        return None
+    elsewhere = participant.left_at is not None and _in_the_room_by_presence(
+        room, participant.user_id
+    )
+    if not _move(
+        participant, ParticipantStatus.LEFT if elsewhere else ParticipantStatus.DENIED
+    ):
         return None
     _tell_denied(room, participant)
     return participant
@@ -370,13 +417,15 @@ def remove_participant(room: Room, user_id) -> RoomParticipant | None:
 
     Somebody who has no row gets one that refuses them: they may be in the room with
     a token the host minted. Returns the row, or None if there is no such user; they
-    are disconnected either way. A provider failure is raised, after the refusal was stored. Calling again
-    is safe and repeats the disconnect. Undone by :func:`clear_denials`.
+    are disconnected either way. A provider failure is raised, after the refusal was
+    stored. Calling again is safe and repeats the disconnect. Undone by :func:`clear_denials`.
     """
     participant = None
     if get_user_model().objects.filter(pk=user_id).exists():
         participant, _ = RoomParticipant.objects.get_or_create(
-            room=room, user_id=user_id, defaults={"status": ParticipantStatus.DENIED}
+            room=room, user_id=user_id,
+            # Gone before ``joined_at``, which the insert sets: never in the room.
+            defaults={"status": ParticipantStatus.DENIED, "left_at": timezone.now()},
         )
     if participant is not None:
         was_waiting = participant.status == ParticipantStatus.WAITING

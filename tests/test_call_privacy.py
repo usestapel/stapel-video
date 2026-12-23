@@ -86,11 +86,14 @@ def test_erasing_the_callee_leaves_the_caller_the_call(user, other_user):
     )
 
 
-def test_a_call_both_have_left_is_deleted(user, other_user, third):
+def test_a_call_both_have_left_is_deleted(
+    user, other_user, third, django_capture_on_commit_callbacks
+):
     _call(user, other_user)
     others = _call(other_user, third, client_call_id=None)
-    erase_subject("account", user.pk)
-    assert erase_subject("account", other_user.pk)["calls"] == 2
+    with django_capture_on_commit_callbacks(execute=True):
+        erase_subject("account", user.pk)
+        assert erase_subject("account", other_user.pk)["calls"] == 2
     assert [c.pk for c in Call.objects.all()] == [others.pk]
 
 
@@ -313,7 +316,7 @@ def test_a_call_between_the_two_accounts_goes(
     with django_capture_on_commit_callbacks(execute=True):
         _merge(user, third)
     assert not Call.objects.exists()
-    assert FakeProvider.deletions == ([room] if state == CallState.ACCEPTED else [])
+    assert FakeProvider.deletions == [room]
 
 
 def test_the_survivors_live_call_stands(user, other_user, third, django_user_model, frames):
@@ -399,6 +402,77 @@ def test_a_moved_denial_stays_one_in_somebody_elses_room(user, other_user, third
     assert RoomParticipant.objects.get(room=room).status == ParticipantStatus.DENIED
 
 
+def _removed_during_the_merge(remove):
+    """Run *remove* once the merge has read its rows and before it writes them."""
+    from django.db import connection
+
+    done = []
+
+    def _wrapper(execute, sql, params, many, context):
+        if not done and sql.startswith('UPDATE "video_participantspan"'):
+            done.append(True)
+            remove()
+        return execute(sql, params, many, context)
+
+    return connection.execute_wrapper(_wrapper)
+
+
+@pytest.mark.parametrize("hosted_by_guest", [False, True])
+def test_a_removal_during_the_merge_stands(user, other_user, third, hosted_by_guest):
+    room = Room.objects.create(
+        created_by=user if hosted_by_guest else other_user, join_code="abc-defg-hij"
+    )
+    row = RoomParticipant.objects.create(
+        room=room, user=user, status=ParticipantStatus.ADMITTED
+    )
+    denied = RoomParticipant.objects.filter(pk=row.pk)
+    with _removed_during_the_merge(lambda: denied.update(status="denied")):
+        _merge(user, third)
+    row.refresh_from_db()
+    assert (row.user_id, row.status) == (third.pk, ParticipantStatus.DENIED)
+    assert row.role == ("host" if hosted_by_guest else "guest")
+
+
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
+def test_a_removal_during_the_merge_stands_under_real_concurrency(user, other_user, third):
+    from threading import Thread
+
+    from django.db import connections
+
+    from stapel_video import services
+
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.ADMITTED)
+
+    def _remove():
+        try:
+            services.remove_participant(room, user.pk)
+        finally:
+            connections.close_all()
+
+    removal = Thread(target=_remove)
+
+    def _begin():
+        removal.start()
+        removal.join(1)
+
+    with _removed_during_the_merge(_begin):
+        _merge(user, third)
+    removal.join(10)
+    row = RoomParticipant.objects.get(room=room)
+    assert (row.user_id, row.status) == (third.pk, ParticipantStatus.DENIED)
+
+
+def test_two_spellings_of_one_id_are_no_merge(user, other_user):
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.ADMITTED)
+    handle_user_merged(SimpleNamespace(event_id="evt", payload={
+        "from_user_id": str(user.pk), "into_user_id": f" {user.pk}".upper().strip(),
+    }))
+    assert RoomParticipant.objects.filter(room=room, user=user).exists()
+
+
 # ── The user row deleted without an erasure ────────────────────────────────
 
 
@@ -422,11 +496,87 @@ def test_deleting_the_account_row_ends_a_live_call(
     assert accept.status_code == 409
 
 
-def test_deleting_both_account_rows_deletes_the_call(user, other_user):
+def test_deleting_both_account_rows_deletes_the_call(
+    user, other_user, django_capture_on_commit_callbacks
+):
     _call(user, other_user)
     user.delete()
     assert Call.objects.exists()
-    other_user.delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        other_user.delete()
+    assert not Call.objects.exists()
+
+
+def test_an_account_loaded_as_a_proxy_is_the_same_account(
+    user, other_user, django_user_model
+):
+    class Staff(django_user_model):
+        class Meta:
+            proxy = True
+            app_label = "users"
+
+    call = _call(user, other_user, CallState.ACCEPTED)
+    Staff.objects.get(pk=user.pk).delete()
+    call.refresh_from_db()
+    assert (call.state, call.caller_id) == (CallState.ENDED, None)
+
+
+def test_other_models_keep_their_fast_deletion():
+    """Django loads every row of a model whose deletion somebody listens to."""
+    from django.db.models.signals import pre_delete
+
+    assert not pre_delete.has_listeners(ParticipantSpan)
+
+
+# ── The media room that is still there when both are gone ──────────────────
+
+
+def _both_leave(how, user, other_user):
+    if how == "rows":
+        type(user).objects.filter(pk__in=(user.pk, other_user.pk)).delete()
+    elif how == "erased":
+        erase_subject("account", user.pk)
+        erase_subject("account", other_user.pk)
+    else:
+        _merge(user, other_user)
+
+
+@pytest.mark.parametrize("how", ["rows", "erased", "merged"])
+def test_the_room_of_a_call_nobody_is_left_in_is_deleted_until_it_is_gone(
+    user, other_user, monkeypatch, django_capture_on_commit_callbacks, how
+):
+    from stapel_video.calls.sweeper import sweep_calls
+
+    def _down(self, room):
+        raise RuntimeError("the media server is down")
+
+    ids = (user.pk, other_user.pk)
+    call = _call(user, other_user, CallState.ACCEPTED, scope_key="tenant")
+    # Older than the sweep looks back for a call somebody is left in.
+    Call.objects.update(started_at=dj_timezone.now() - timedelta(days=30))
+    with monkeypatch.context() as patched:
+        patched.setattr(FakeProvider, "delete_room", _down)
+        with django_capture_on_commit_callbacks(execute=True):
+            _both_leave(how, user, other_user)
+    row = Call.objects.get()
+    assert (row.room_name, row.state) == (call.room_name, CallState.ENDED)
+    assert (row.caller_id, row.callee_id, row.caller_session, row.answered_session,
+            row.client_call_id, row.thread_key, row.scope_key) == (None,) * 5 + ("", "")
+    for uid in ids:
+        assert VideoGDPRProvider().export(uid)["calls"] == []
+        assert erase_subject("account", uid)["calls"] == 0
+
+    assert sweep_calls(now=row.media_retry_at + timedelta(seconds=1))["rooms_deleted"] == 1
+    assert FakeProvider.deletions == [call.room_name]
+    assert not Call.objects.exists()
+
+
+def test_a_provider_that_deletes_no_rooms_keeps_no_row(user, other_user, monkeypatch):
+    from stapel_video.providers import VideoProvider
+
+    monkeypatch.setattr(FakeProvider, "delete_room", VideoProvider.delete_room)
+    _call(user, other_user)
+    _both_leave("erased", user, other_user)
     assert not Call.objects.exists()
 
 
@@ -488,7 +638,7 @@ def test_a_party_who_went_while_it_was_placed_is_not_called_none(
 # ── People, not recorders ──────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("kind", ["egress", "agent", "ingress", "sip", "other"])
+@pytest.mark.parametrize("kind", ["egress", "agent", "ingress"])
 def test_a_recorder_that_leaves_ends_no_call(client, user, other_user, kind):
     """Nor is it counted as somebody who was there."""
     call = _call(user, other_user, CallState.ACCEPTED, answered_at=T0)
@@ -508,7 +658,7 @@ def test_the_meter_takes_no_recorder_from_a_hosts_own_handler(user):
     assert not ParticipantSpan.objects.exists()
 
 
-@pytest.mark.parametrize("kind", ["standard", None])
+@pytest.mark.parametrize("kind", ["standard", "sip", "other", None])
 def test_a_person_who_leaves_does(client, user, other_user, kind):
     """A provider that reports no kind reports people."""
     call = _call(user, other_user, CallState.ACCEPTED, answered_at=T0)

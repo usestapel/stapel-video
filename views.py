@@ -547,7 +547,9 @@ class MediaAdmissionView(APIView):
     read.
 
     204 lets the connection through. 403 refuses it, also when no token was
-    presented at all. 503 means there is no verdict: a client may retry it, and
+    presented at all, and any method but GET, of this request or of the original one
+    (``X-Original-Method``): the media server reads a token from a form body, which
+    is not seen here. 503 means there is no verdict: a client may retry it, and
     stops on a 403. The body is always empty.
 
     The request headers hold a live credential, so Django's own report of a 4xx or
@@ -574,15 +576,29 @@ class MediaAdmissionView(APIView):
                     "sent no Authorization header."
                 ),
             ),
+            OpenApiParameter(
+                "X-Original-Method", str, OpenApiParameter.HEADER,
+                description="The original request's method; anything but GET is refused.",
+            ),
         ],
         responses={204: None, 403: None, 503: None},
     )
     def get(self, request):  # noqa: R007
-        verdict = verdict_for_request(
+        if request.META.get("HTTP_X_ORIGINAL_METHOD", "GET").upper() != "GET":
+            return self._answer(False)
+        return self._answer(verdict_for_request(
             request.META.get("HTTP_X_ORIGINAL_URI"),
             request.META.get("HTTP_X_ORIGINAL_AUTHORIZATION"),
             request.META.get("HTTP_AUTHORIZATION"),
-        )
+        ))
+
+    def http_method_not_allowed(self, request, *args, **kwargs):
+        return self._answer(False)
+
+    head = options = http_method_not_allowed
+
+    @staticmethod
+    def _answer(verdict):
         response = HttpResponse(
             status={True: 204, False: 403, None: 503}[verdict],
             headers={"Cache-Control": "no-store"},
