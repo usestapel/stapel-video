@@ -458,12 +458,15 @@ def remove_participant(room: Room, user_id) -> RoomParticipant | None:
     Somebody who has no row gets one that refuses them: they may be in the room with
     a token the host minted. If their account is merged into another one meanwhile,
     the refusal lands on the row of the surviving account, and both are disconnected.
-    An account that was absorbed *before* the call is not followed: its id refuses
-    that id only.
+    An account that was absorbed *before* the call is not followed.
 
-    Returns the row that refuses them, whose ``user_id`` may therefore be another
-    than *user_id*, or None if there is no such user; they are disconnected either
-    way. A provider failure is raised, after the refusal was stored. Calling again is
+    Returns the row of the person who held a place in this room and is now out; its
+    ``user_id`` is another than *user_id* after such a merge. None: this id held no
+    place here. The refusal is stored (unless there is no such user) and the id is
+    disconnected, but that says nothing about a person: a merge may have moved them to
+    another account. Read the participants again and remove whoever is there.
+
+    A provider failure is raised, after the refusal was stored. Calling again is
     safe and repeats the disconnect. Undone by :func:`clear_denials`.
 
     Raises:
@@ -484,7 +487,19 @@ def remove_participant(room: Room, user_id) -> RoomParticipant | None:
     if participant is not None and str(participant.user_id) != str(user_id):
         identities.append(participant.user_id)
     transaction.on_commit(lambda: _disconnect(room_ref, identities))
+    if participant is None or _never_joined(participant):
+        return None
     return participant
+
+
+def _never_joined(participant: RoomParticipant) -> bool:
+    """Is this row only a refusal, stored for somebody who had none
+    (:func:`_refuse`)? :func:`participants_queryset` leaves the same rows out."""
+    return (
+        participant.status == ParticipantStatus.DENIED
+        and participant.left_at is not None
+        and participant.left_at <= participant.joined_at
+    )
 
 
 #: How often a removal looks for a row that keeps going away.

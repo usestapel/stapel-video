@@ -771,13 +771,13 @@ provider's own `remove_participant` only disconnects, and the check would let th
 back in. A provider failure is raised after the refusal was stored; call again to
 repeat the disconnect.
 
-A removal that coincides with a merge of that account ends with the surviving account
-refused and both disconnected; the returned row names the surviving one. If the row goes
-away and no refusal could be stored (the account was deleted meanwhile, or merged where
-its user row goes with it), it raises `services.RemovalNotStored`: the person is
-disconnected and may return, so read the participants again and repeat it. An id that was
-absorbed before the call is not followed and refuses only itself: remove the id the
-participants list has now, not that of a connection opened before signing in.
+What it answers:
+
+| Result | Meaning | What to do |
+|---|---|---|
+| a row | the person who held a place in the room is out. After a merge that ran at the same moment it is the row of the surviving account, and both were disconnected | nothing |
+| `None` | this id held no place here. The refusal is stored (unless there is no such user) and the id is disconnected, but the person may still be in the room: an account merge that was over before may have moved them to another id, for instance when the connection was opened before signing in | read the participants again and remove whoever is there |
+| `services.RemovalNotStored` | the row went away meanwhile and no refusal is stored (the account was deleted, or merged where its user row goes with it). The id is disconnected and may return | read the participants again and retry |
 
 There is no way back in the API. For a mistake, the admin
 action "Take back a removal or denial" on `RoomParticipant`

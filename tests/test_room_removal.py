@@ -101,10 +101,41 @@ def test_somebody_without_a_row_is_refused_from_then_on(
 ):
     """They may have joined with a token the host minted itself."""
     Room.objects.update(access_level="public")
-    with django_capture_on_commit_callbacks(execute=True):
-        assert services.remove_participant(room, other_user.pk).status == "denied"
-    assert FakeProvider.removals == [(ROOM, str(other_user.pk))]
+    for times in (1, 2):
+        with django_capture_on_commit_callbacks(execute=True):
+            # Refused, but nobody who held a place here is out: that is not said.
+            assert services.remove_participant(room, other_user.pk) is None
+        assert FakeProvider.removals == [(ROOM, str(other_user.pk))] * times
+        assert RoomParticipant.objects.get(room=room).status == ParticipantStatus.DENIED
     assert _join(api_client, other_user).status_code == 403
+
+
+@pytest.mark.parametrize("both_had_rows", [False, True])
+@pytest.mark.parametrize("user_row_kept", [True, False])
+def test_an_id_absorbed_before_the_removal_is_not_reported_as_removed(
+    room, seated, other_user, django_user_model, django_capture_on_commit_callbacks,
+    both_had_rows, user_row_kept,
+):
+    """The person goes on under the surviving account, which the participants list
+    shows; removing that one is what puts them out."""
+    survivor = django_user_model.objects.create_user(username="carol", password="x")
+    if both_had_rows:
+        RoomParticipant.objects.create(
+            room=room, user=survivor, status=ParticipantStatus.ADMITTED
+        )
+    absorbed = other_user.pk
+    _merged(other_user, survivor)
+    if not user_row_kept:
+        django_user_model.objects.filter(pk=absorbed).delete()
+    for _ in range(2):
+        with django_capture_on_commit_callbacks(execute=True):
+            assert services.remove_participant(room, absorbed) is None
+    assert set(FakeProvider.removals) == {(ROOM, str(absorbed))}
+    (listed,) = services.participants_queryset(room)
+    assert (listed.user_id, listed.status) == (survivor.pk, ParticipantStatus.ADMITTED)
+    told = services.remove_participant(room, listed.user_id)
+    assert (told.pk, told.status) == (listed.pk, ParticipantStatus.DENIED)
+    assert not _may_connect(survivor)
 
 
 def test_an_id_that_is_nobodys_is_only_disconnected(
@@ -160,7 +191,8 @@ def test_a_row_that_went_away_is_written_again(
         with _before_the_mark(lambda: seated.delete()):
             told = services.remove_participant(room, other_user.pk)
     row = RoomParticipant.objects.get(room=room)
-    assert (told.pk, row.user_id, row.status) == (row.pk, other_user.pk, "denied")
+    assert (row.user_id, row.status) == (other_user.pk, "denied")
+    assert told is None  # the place they held went away by itself
     assert FakeProvider.removals == [(ROOM, str(other_user.pk))]
 
 
@@ -183,7 +215,8 @@ def test_a_removal_that_cannot_be_stored_is_no_success(
             services.remove_participant(room, other_user.pk)
     assert asked == [(ROOM, other_user.pk)]
     # The remedy is to ask again.
-    assert services.remove_participant(room, other_user.pk).status == "denied"
+    services.remove_participant(room, other_user.pk)
+    assert RoomParticipant.objects.get(room=room).status == ParticipantStatus.DENIED
 
 
 def test_both_identities_are_disconnected_even_if_one_fails(

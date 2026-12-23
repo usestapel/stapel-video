@@ -76,7 +76,14 @@ a removal or the end of a call keeps full media access until it expires.
   remains the version below which `stapel_video.W010` warns. No dependency changed.
 - **A client that joins rooms** can get 409 `error.409.video_join_interrupted` and
   repeats the join.
+- **A client that keeps participant ids** reads the participants again after an account
+  merge: in a room where both accounts had a row, the surviving account's participant
+  `id` changes (to that of the absorbed one).
 - **Python callers of `services.join_room`** handle `services.JoinInterrupted`.
+- **Python callers of `services.remove_participant`** handle `None`: that id held no place
+  in the room, and nobody is reported as removed. A host that takes everything but an
+  exception for "removed" is wrong then: it reads the participants again and removes
+  whoever is there.
 - **A client or a report that reads calls** has to accept `""` for `caller_id` or
   `callee_id`, and Python code `None`.
 - **An out-of-tree `VideoProvider`** keeps working. Without `read_token` the
@@ -192,8 +199,8 @@ All of these apply at default settings.
 - **A removal follows a merge that runs at the same moment, not one that is over.** It
   then ends with the surviving account refused. But an id that was absorbed earlier,
   for instance that of a connection opened before signing in, refuses only itself, and
-  the person can return under the surviving account. Remove the id that the
-  participants list has now.
+  the person stays under the surviving account. The signal is the return value `None`:
+  read the participants again and remove the id listed there.
 - **A removal can fail with `services.RemovalNotStored`** when the person's row goes
   away meanwhile and no refusal could be stored: the account was deleted, or merged in
   the topology above. They are disconnected and may return; read the participants again
@@ -235,7 +242,8 @@ All of these apply at default settings.
   unknown value, `W012` when the host has its own rooms and the default resolver.
 - `MEDIA_ADMISSION_RESOLVER`: the rule itself, answering yes, no or no verdict.
   The default reads this module's calls and rooms.
-- `services.remove_participant`: refuse a person for a room and disconnect them.
+- `services.remove_participant`: refuse a person for a room and disconnect them. It
+  returns their row, or `None` for an id that held no place there.
   `services.clear_denials` and an admin action on `RoomParticipant` take a mistake
   back.
 - `services.presentable_name(name, user_id)`: the rule for what may be shown as a name.
