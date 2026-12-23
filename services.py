@@ -28,7 +28,7 @@ from .realtime import (
     SIGNAL_WAITING,
     notify_lobby,
 )
-from .scope import get_scope_provider
+from .scope import is_scope_member
 
 
 def _display_name(user) -> str:
@@ -156,7 +156,7 @@ def _should_auto_admit(room: Room, user, request) -> bool:
     if room.access_level == AccessLevel.PUBLIC:
         return True
     if room.access_level == AccessLevel.SCOPE_TRUSTED:
-        if get_scope_provider().is_member(request, room.scope_key):
+        if is_scope_member(request, room.scope_key):
             return True
     # A host who dropped the lobby mid-call (admit_required off) lets anyone in.
     if not room.admit_required:
@@ -173,8 +173,8 @@ def join_room(
     where status is ``admitted`` (token present), ``waiting`` or ``denied``.
 
     ``client_session_id`` is forwarded untouched to the provider — it is the
-    caller's own browser mark, and a token minted without it re-ghosts on the
-    next reload (see ``VideoProvider.mint_join_token``).
+    caller's own id per tab and device, and a token minted without it re-ghosts
+    on the next reload (see ``VideoProvider.mint_join_token``).
     """
     existing = RoomParticipant.objects.filter(room=room, user=user).first()
     if existing is not None:

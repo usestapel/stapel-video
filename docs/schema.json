@@ -240,7 +240,7 @@
     "/video/api/v1/calls/{call_id}/token": {
       "post": {
         "operationId": "video_api_v1_calls_token_create",
-        "description": "``POST /calls/{id}/token`` — a fresh credential for a call in progress.\n\nA media token is presented AGAIN on every full reconnect and nothing\nre-mints it automatically, so without this endpoint the token's TTL is a\nhard ceiling on coming back from a tunnel — and the failure looks like a\nnetwork fault rather than an expiry. Live calls only: re-minting a grant\nfor a call that is over would hand out a key to a room nobody is in.\n\nThe callee of a call that is still ringing gets 409\n``video_call_not_accepted``: their first token comes from ``accept``. The\ncaller already holds one from ``POST /calls`` and may renew it.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "``POST /calls/{id}/token`` — a fresh credential for a call in progress.\n\nA media token is presented AGAIN on every full reconnect and nothing\nre-mints it automatically, so without this endpoint the token's TTL is a\nhard ceiling on coming back from a tunnel — and the failure looks like a\nnetwork fault rather than an expiry. Live calls only: re-minting a grant\nfor a call that is over would hand out a key to a room nobody is in.\n\nThe callee of a call that is still ringing gets 409\n``video_call_not_accepted``: their first token comes from ``accept``. The\ncaller already holds one from ``POST /calls`` and may renew it.\n\nA callee naming another ``client_session_id`` than the one that accepted gets\n409 ``video_call_state``: the call stays on the device that answered it.\nWithout one, or when ``accept`` named none, the token is minted.\n\n**Permissions:** `IsAuthenticated`",
         "parameters": [
           {
             "in": "path",
@@ -948,7 +948,7 @@
           "client_session_id": {
             "type": "string",
             "nullable": true,
-            "description": "A stable per-browser id the client keeps across"
+            "description": "Unique per tab and device, never shared by two tabs"
           }
         }
       },
@@ -1119,7 +1119,7 @@
           "client_session_id": {
             "type": "string",
             "nullable": true,
-            "description": "Stable per-browser mark — see JoinRequest"
+            "description": "Unique per tab and device — see JoinRequest"
           }
         }
       },

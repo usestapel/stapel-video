@@ -43,7 +43,7 @@ from .errors import (
 from .ice import ice_servers_for
 from .models import AccessLevel, ParticipantRole
 from .providers import VideoProviderError
-from .scope import get_scope_provider
+from .scope import resolve_scope_key
 from .serializers import (
     WebhookAckSerializer,
     AdmitResponseSerializer,
@@ -189,7 +189,7 @@ class RoomListCreateView(SerializerSeamMixin, APIView):
         access_level = data.access_level
         if access_level is not None and access_level not in AccessLevel.values:
             return StapelErrorResponse(400, ERR_400_INVALID_ACCESS_LEVEL)
-        scope_key = get_scope_provider().resolve(request)
+        scope_key = resolve_scope_key(request)
         room = services.create_room(
             request.user,
             scope_key=scope_key,

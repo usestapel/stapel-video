@@ -19,7 +19,8 @@ otherwise turn the gate off for everyone at once, and nothing would look
 wrong).
 
 A deployment with no chat at all points ``CALL_AUTHORIZER`` at its own
-callable. It does not get an open default.
+callable: a plain function, of which only a literal ``True`` allows the call
+(:mod:`stapel_video.strict`). It does not get an open default.
 """
 from __future__ import annotations
 
@@ -89,7 +90,7 @@ def _participants_of(thread_key: str) -> set | None:
         return None
 
     entry = ((answer or {}).get("conversations") or {}).get(str(thread_key)) or {}
-    if not entry.get("exists"):
+    if entry.get("exists") is not True:
         return None
     return {
         str(p.get("user_id"))

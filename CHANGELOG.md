@@ -1,5 +1,42 @@
 # Changelog
 
+## [Unreleased]
+
+### Upgrade
+
+- **Check your authorisation callables.** `CALL_AUTHORIZER`, `USAGE_AUTHORIZER`
+  and the `is_member` / `resolve` methods of `SCOPE_PROVIDER` must be plain
+  (non-async) functions. A yes must be a literal `True`: wrap a truthy result in
+  `bool(...)`. `resolve` must return a string, so wrap a UUID in `str(...)`.
+
+### Behaviour changes
+
+All of these apply at default settings.
+
+- **Only a literal `True` authorizes.** From `CALL_AUTHORIZER`,
+  `USAGE_AUTHORIZER` and `SCOPE_PROVIDER.is_member`, any other value (a
+  coroutine, a class instance, `None`, `1`, `"yes"`) and any exception is a
+  refusal, logged with the setting's name. Truthy values used to allow, and an
+  exception was a 500. A DRF `APIException` still passes through, so a host can
+  answer 503. The default call authorizer reads `exists` from the conversation
+  service the same way.
+- **`SCOPE_PROVIDER.resolve` must return a string.** Anything else answers 503
+  and creates nothing. `None` still means "no scope" when placing a call.
+- **`POST /calls/{id}/token` from another device of the callee answers 409**
+  `error.409.video_call_state`, when `accept` named a `client_session_id` and the
+  request names a different one. It minted a token, which moved the call. The
+  same session, or none, gets a token as before.
+
+### Added
+
+- `stapel_video.E013`: an authorisation callable is an async function, a class, a
+  generator or (for `CALL_AUTHORIZER`) missing, so it would refuse everybody.
+
+### Fixed
+
+- `client_session_id` of `JoinRequest` and `RoomCreateRequest` is described as
+  what it is: an id per tab and device, not per browser.
+
 ## [0.15.0] — 2026-12-23
 
 Minor. 1:1 call signalling: repeats, simultaneous calls, several devices and

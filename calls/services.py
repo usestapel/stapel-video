@@ -34,7 +34,8 @@ from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 
 from ..providers import VideoProviderError, get_video_provider
-from ..scope import get_scope_provider
+from ..scope import resolve_scope_key
+from ..strict import allows
 from .models import (
     LIVE_STATES,
     Call,
@@ -173,15 +174,15 @@ def create_call(
     callee = _resolve_callee(caller, callee_id)
     thread_key = str(thread_key or "")
 
-    authorizer = video_settings.CALL_AUTHORIZER
-    if not authorizer(
-        request, caller=caller, callee_id=callee.pk, thread_key=thread_key
+    if not allows(
+        "CALL_AUTHORIZER", video_settings.CALL_AUTHORIZER,
+        request, caller=caller, callee_id=callee.pk, thread_key=thread_key,
     ):
         raise CallNotAllowed(
             f"user {caller.pk} may not call {callee.pk} on thread {thread_key!r}"
         )
 
-    scope_key = get_scope_provider().resolve(request) or ""
+    scope_key = resolve_scope_key(request, default="")
 
     # The id is allocated HERE, not by the insert's default, because
     # ``room_name`` is unique and derived from it. Inserting with a
@@ -553,11 +554,22 @@ def mint_token_for(
     The caller holds one from the start of the ring and may renew it. For the
     callee of an accepted call this is also the way back in when the response
     to ``accept`` was lost.
+
+    A callee who names a different session than the one that answered is refused:
+    another device does not take the call over. Naming none is allowed, and so is
+    any session when ``accept`` named none.
     """
     if not call.is_live:
         raise InvalidCallState(call.state)
     if call.state == CallState.RINGING and str(call.callee_id) == str(user.pk):
         raise CallNotAccepted(call.state)
+    if (
+        client_session_id
+        and call.answered_session
+        and str(call.callee_id) == str(user.pk)
+        and call.answered_session != _session_key(client_session_id)
+    ):
+        raise InvalidCallState(call.state)
     return _grant(call, user, client_session_id, request)
 
 

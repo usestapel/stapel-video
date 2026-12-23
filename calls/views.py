@@ -314,6 +314,10 @@ class CallTokenView(_CallActionView):
     The callee of a call that is still ringing gets 409
     ``video_call_not_accepted``: their first token comes from ``accept``. The
     caller already holds one from ``POST /calls`` and may renew it.
+
+    A callee naming another ``client_session_id`` than the one that accepted gets
+    409 ``video_call_state``: the call stays on the device that answered it.
+    Without one, or when ``accept`` named none, the token is minted.
     """
 
     request_serializer_class = CallSessionRequestSerializer

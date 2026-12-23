@@ -136,7 +136,7 @@ class RoomCreateRequest:
             configured DEFAULT_ACCESS_LEVEL axis default.
         admit_required: Whether the lobby starts on. Omit for the configured
             DEFAULT_ADMIT_REQUIRED axis default.
-        client_session_id: Stable per-browser mark — see JoinRequest.
+        client_session_id: Unique per tab and device — see JoinRequest.
     """
 
     access_level: Optional[str] = None
@@ -149,9 +149,8 @@ class JoinRequest:
     """Join a room.
 
     Attributes:
-        client_session_id: A stable per-browser id the client keeps across
-            reloads (and only across reloads — a genuinely new tab or device
-            should send a different one). The provider folds it into the
+        client_session_id: Unique per tab and device, never shared by two tabs.
+            Keep it across a reload of the same tab. The provider folds it into the
             connection identity so a reconnect after a reload lands under the
             SAME identity and the vendor evicts the pre-reload connection on
             sight, instead of leaving a ghost tile until its disconnect

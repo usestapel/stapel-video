@@ -142,7 +142,8 @@ DEFAULTS = {
     # of the thread the call hangs off, read through
     # CALL_PARTICIPANTS_FUNCTION. Fail-closed: no thread, no answer, or no
     # verdict is a refusal. A user id is not a phone number, and without this
-    # the id in a public listing page is a ringer.
+    # the id in a public listing page is a ringer. A plain function; only a
+    # literal True allows (stapel_video.strict).
     "CALL_AUTHORIZER": "stapel_video.calls.authorize.thread_participants",
     # Comm Function that answers "who is in this conversation". A NAME, not
     # an import: the answer comes over the bus from whichever service owns
@@ -276,7 +277,7 @@ DEFAULTS = {
     # registry in a deployment that cannot ask about mandates at all (no
     # stapel_workspaces, no routed seam). The default is staff-only, because
     # the honest fallback for "nothing here knows who owns this partition" is
-    # the operator, not everyone.
+    # the operator, not everyone. A plain function; only a literal True allows.
     "USAGE_AUTHORIZER": "stapel_video.usage.staff_only_authorizer",
     # DRF rate for the `video-scope-usage` throttle scope, read from THIS
     # namespace: a library does not own the project's DEFAULT_THROTTLE_RATES.

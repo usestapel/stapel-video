@@ -88,7 +88,7 @@ class VideoProvider(ABC):
         nothing.
 
         ``client_session_id``, when the caller supplies one, makes the
-        connection identity DETERMINISTIC for that browser instead of random.
+        connection identity DETERMINISTIC for that tab or device instead of random.
         The identity is the only handle a provider has on a connection, so a
         fresh random one per connect means a page reload arrives as a
         *stranger*: the pre-reload connection is still seated, and the vendor

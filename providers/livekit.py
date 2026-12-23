@@ -106,7 +106,7 @@ class LiveKitProvider(VideoProvider):
             api_secret=conf.LIVEKIT_API_SECRET,
         )
         # Stable identity across a reload when the caller supplies a
-        # client_session_id (a per-browser mark the frontend keeps). LiveKit
+        # client_session_id (an id per tab and device). LiveKit
         # evicts the OLD connection the instant a new one connects under the
         # same identity, so a reload kills its own pre-reload ghost tile
         # immediately instead of leaving it to rot on LiveKit's disconnect

@@ -261,6 +261,45 @@ def test_a_lost_accept_response_is_recovered_without_a_session(
     assert resp.data["token"] and resp.data["url"]
 
 
+def test_a_renewal_that_names_another_session_is_refused(api_client, user, other_user):
+    """The call is in one place; a second device does not move it silently."""
+    call = _answered(api_client, user, other_user, session="phone")
+    minted = len(FakeProvider.call_mints)
+    resp = _post(
+        api_client, other_user, "video-call-token", call.pk, client_session_id="laptop"
+    )
+    assert resp.status_code == 409
+    assert resp.data["localizable_error"] == "error.409.video_call_state"
+    assert "token" not in resp.data
+    assert len(FakeProvider.call_mints) == minted
+
+
+@pytest.mark.parametrize("session", ["phone", "p" * 400])
+def test_the_answering_session_renews(api_client, user, other_user, session):
+    call = _answered(api_client, user, other_user, session=session)
+    resp = _post(
+        api_client, other_user, "video-call-token", call.pk, client_session_id=session
+    )
+    assert resp.status_code == 200 and resp.data["token"]
+
+
+def test_the_answering_session_does_not_bind_the_caller(api_client, user, other_user):
+    call = _answered(api_client, user, other_user, session="phone")
+    resp = _post(
+        api_client, user, "video-call-token", call.pk, client_session_id="callers-tab"
+    )
+    assert resp.status_code == 200
+
+
+def test_an_accept_without_a_session_binds_nobody(api_client, user, other_user):
+    call_id = _ringing(api_client, user, other_user)
+    assert _post(api_client, other_user, "video-call-accept", call_id).status_code == 200
+    resp = _post(
+        api_client, other_user, "video-call-token", call_id, client_session_id="laptop"
+    )
+    assert resp.status_code == 200
+
+
 def test_an_accept_the_provider_failed_leaves_the_call_ringing(
     api_client, user, other_user, frames
 ):

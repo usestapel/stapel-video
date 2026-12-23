@@ -21,6 +21,8 @@ cannot run with; W-level for entries that only degrade lazily.
 - USAGE_AUTHORIZER unimportable / not callable -> E (the per-scope usage read
   would 500 behind its own authorization gate, in exactly the deployment
   shape — no workspaces — where that fallback is the only authority).
+- An authorization callable that is async, a class or a generator -> E (only a
+  literal ``True`` authorizes, so it would refuse everybody).
 - The presence sweeper / span retention not scheduled in a deployment that
   drives a beat schedule -> W. Both are jobs whose absence is invisible:
   unswept spans stay open and keep counting, unpurged spans just accumulate.
@@ -280,6 +282,56 @@ def check_usage_authorizer(app_configs, **kwargs):
             )
         ]
     return []
+
+
+@checks.register(checks.Tags.compatibility)
+def check_authorization_callables(app_configs, **kwargs):
+    """E013: a callable that decides access can never answer ``True``.
+
+    Only a literal ``True`` authorizes (:mod:`stapel_video.strict`), so an
+    ``async def``, a class or a generator function refuses everybody. Covers
+    ``CALL_AUTHORIZER``, ``USAGE_AUTHORIZER`` (whose import is E011's) and the
+    ``is_member`` and ``resolve`` methods of ``SCOPE_PROVIDER`` (E003/E004 cover
+    the provider itself).
+
+    What it cannot see: what a plain function returns.
+    """
+    from .conf import video_settings
+    from .strict import why_never_true
+
+    problems = []
+    try:
+        reason = why_never_true(video_settings.CALL_AUTHORIZER)
+    except Exception as exc:
+        reason = f"could not be imported: {exc}"
+    problems.append(("STAPEL_VIDEO['CALL_AUTHORIZER']", reason))
+    try:
+        authorizer = video_settings.USAGE_AUTHORIZER
+    except Exception:
+        authorizer = None
+    if callable(authorizer):
+        problems.append(("STAPEL_VIDEO['USAGE_AUTHORIZER']", why_never_true(authorizer)))
+    try:
+        provider = video_settings.SCOPE_PROVIDER
+    except Exception:
+        provider = None
+    for method in ("is_member", "resolve"):
+        if hasattr(provider, method):
+            problems.append((
+                f"STAPEL_VIDEO['SCOPE_PROVIDER'].{method}",
+                why_never_true(getattr(provider, method)),
+            ))
+    return [
+        checks.Error(
+            f"{where} {reason}. Its answer decides access and only a plain "
+            "value counts, so it would refuse everybody.",
+            hint="Point it at a plain (not async) function that returns a bool "
+            "(for resolve, a string).",
+            id="stapel_video.E013",
+        )
+        for where, reason in problems
+        if reason
+    ]
 
 
 @checks.register(checks.Tags.compatibility)

@@ -152,7 +152,17 @@ a token is not the thing to hand out while the question is open.
 Guarded by system checks `E003`/`E004` (importable, correctly typed) and
 `E009`/`W002` — running the shipped single-scope provider is an ERROR where
 this deployment has workspaces, a warning where it is genuinely standalone. A
-host returns e.g. the active `workspace_id` and real membership.
+host returns e.g. the active `workspace_id` (as a string) and real membership.
+
+**Only a literal `True` authorizes.** `is_member`, `CALL_AUTHORIZER` (§ 4b) and
+`USAGE_AUTHORIZER` (§ 7) are called through `stapel_video.strict.allows`: any
+other return value (`None`, `1`, a model row, a coroutine) and any exception is
+a refusal, logged with the setting's name. A DRF `APIException` passes through,
+so a host that could not find out can answer 503. They must be plain functions,
+not `async def`; `stapel_video.E013` rejects async functions, classes and
+generators at boot. `resolve` must return a string (`""` for no scope); anything
+else is 503 and nothing is created, except that `None` means "no scope" when
+placing a call.
 
 ### 3. Live rooms — `LIVE_ROOMS_PROVIDER` (dotted path, replace)
 
@@ -201,6 +211,8 @@ refusals. That matters most in the failure nobody would notice — a bus outage
 would otherwise turn the gate off for everybody at once, with nothing looking
 wrong.
 
+A host callable must answer a literal `True` to allow the call (§ 2).
+
 A deployment with no conversation layer points this at its own callable, or at
 the shipped `stapel_video.calls.authorize.allow_any` — which exists so that
 "anybody may ring anybody" is a line somebody signed rather than a default
@@ -241,6 +253,12 @@ recorded as sent (below).
 without one may be two devices, and only one may join. A client that sends none
 and loses the response recovers by reading the call (`GET /calls/active`) and
 posting to `/calls/{id}/token`, which serves the callee of an accepted call.
+
+**The call stays on the device that answered.** When `accept` named a session,
+`/calls/{id}/token` answers a callee who names a different one 409
+`video_call_state`. The same session, or none, gets a token; so does any session
+when `accept` named none. The caller's session is not stored, so the caller may
+renew from any device.
 
 **The session id is unique per tab and per device.** Keep it across a reload of
 the same tab, and never share it between the tabs of one browser (not in
@@ -603,7 +621,8 @@ answer and must not look like a permissions bug.
 
 Where nothing can answer the mandate question at all, `USAGE_AUTHORIZER`
 decides — staff-only by default, because that degradation is the operator, not
-everyone. `stapel_video.E011` refuses to boot on a broken path.
+everyone. Only a literal `True` opens the read (§ 2). `stapel_video.E011` refuses
+to boot on a broken path, `E013` on an async function or a class.
 
 Rows carry user **ids**. This library never learns anybody's display name; the
 host resolves it from the roster it already has (the profiles pair, the
