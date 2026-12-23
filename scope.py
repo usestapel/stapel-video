@@ -9,7 +9,13 @@ single global scope where every authenticated user is a member.
 """
 from __future__ import annotations
 
+import logging
+
 from stapel_core.django.scope import MandateScopeMixin
+
+from .strict import allows, discard
+
+logger = logging.getLogger(__name__)
 
 
 class ScopeProvider:
@@ -17,7 +23,10 @@ class ScopeProvider:
     point ``STAPEL_VIDEO["SCOPE_PROVIDER"]`` at it to scope video rooms."""
 
     def resolve(self, request) -> str:
-        """Return the scope_key to stamp on rooms created via ``request``."""
+        """Return the scope_key to stamp on rooms created via ``request``.
+
+        A plain method returning a ``str``; ``""`` means no scope.
+        """
         raise NotImplementedError
 
     def filter(self, queryset, request):
@@ -33,7 +42,8 @@ class ScopeProvider:
         (no scope) has no trusted members by definition unless a provider says
         otherwise.
 
-        Answer False for "not a member". Raise
+        A plain (not ``async``) method returning a ``bool``: only a literal
+        ``True`` admits. Answer False for "not a member". Raise
         ``stapel_core.django.api.permissions.MandateUnavailable`` (503) for
         "could not find out": a token is not the thing to hand out while the
         question is still open.
@@ -75,3 +85,39 @@ def get_scope_provider() -> ScopeProvider:
 
     provider = video_settings.SCOPE_PROVIDER
     return provider() if isinstance(provider, type) else provider
+
+
+def is_scope_member(request, scope_key: str) -> bool:
+    """Did the provider answer ``is_member`` with a literal ``True``?
+
+    An exception is "could not find out" and answers 503, so that the join leaves
+    no row behind.
+    """
+    from stapel_core.django.api.permissions import MandateUnavailable
+
+    return allows(
+        "SCOPE_PROVIDER.is_member", get_scope_provider().is_member, request, scope_key,
+        or_raise=MandateUnavailable,
+    )
+
+
+def resolve_scope_key(request, *, default: str | None = None) -> str:
+    """The scope key the provider names for *request*.
+
+    A key is a string. ``None`` becomes ``default`` where the caller has one.
+    Anything else raises ``MandateUnavailable`` (503): stored, it would be a
+    partition no reader can name.
+    """
+    answer = get_scope_provider().resolve(request)
+    if answer is None and default is not None:
+        return default
+    if isinstance(answer, str):
+        return answer
+    from stapel_core.django.api.permissions import MandateUnavailable
+
+    logger.error(
+        "video: SCOPE_PROVIDER.resolve answered %s, not a string; refusing",
+        type(answer).__name__,
+    )
+    discard(answer)
+    raise MandateUnavailable()

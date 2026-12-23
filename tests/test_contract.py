@@ -50,9 +50,9 @@ ARTIFACTS = TRIAD + ("schema.v2.json", "capabilities.json", "llms.txt")
 #: generator's 4000 default) when 1:1 calls added a second lifecycle to the
 #: module — nine surface entries, four config axes and six error keys. Same
 #: deliberate exception stapel-calendar (5000), stapel-workspaces (4500) and
-#: stapel-auth (8000) already take. The budget stays enforced, just at 8500;
-#: this constant existing is what makes a silent raise impossible.
-LLMS_TXT_BUDGET = "8500"
+#: stapel-auth (8000) already take. The budget stays enforced, at 9300 since
+#: 0.16.0 (the media boundary). This constant existing is what makes a silent raise impossible.
+LLMS_TXT_BUDGET = "9300"
 
 
 def _emit(out_dir: Path) -> None:
@@ -133,12 +133,13 @@ def test_schema_refs_are_self_contained():
 
 
 def test_protected_paths_carry_jwt_security():
-    """Every authenticated operation carries JWTCookieAuth. The webhook is
-    deliberately unauthenticated (provider-signed) and is exempt."""
+    """Every authenticated operation carries JWTCookieAuth. Two are exempt,
+    because a signature is their credential: the webhook (signed by the provider)
+    and the media admission check (the media token itself)."""
     schema = json.loads((DOCS / "schema.json").read_text())
     missing = []
     for path, operations in schema["paths"].items():
-        if path.endswith("/webhook"):
+        if path in ("/video/api/v1/webhook", "/video/api/v1/media/admission"):
             continue
         for method, op in operations.items():
             if method not in ("get", "post", "put", "patch", "delete"):
@@ -170,6 +171,8 @@ def test_capabilities_axes():
         "VIDEO_PROVIDER",
         "DEFAULT_ACCESS_LEVEL",
         "DEFAULT_ADMIT_REQUIRED",
+        # Whether a person who was removed can come back with their old token.
+        "MEDIA_BOUNDARY",
         # Each of these is visible to the two people on the call: how long
         # their phone rings, how long a call may run, how long a dropped
         # connection has to come back, whether the ring reaches them out of
@@ -183,6 +186,7 @@ def test_capabilities_axes():
     }
     assert axes["DEFAULT_ACCESS_LEVEL"]["default"] == "restricted"
     assert axes["DEFAULT_ADMIT_REQUIRED"]["kind"] == "bool"
+    assert axes["MEDIA_BOUNDARY"]["default"] == ""
     assert axes["CALL_RING_TIMEOUT_SECONDS"]["default"] == 45
     for axis in axes.values():
         # Behavioral, not gating: they change behavior, not which endpoints exist.
@@ -199,6 +203,7 @@ def test_capabilities_extension_points_cover_the_seams():
         # The call seams: who may ring whom, and where the thread line goes.
         "CALL_AUTHORIZER",
         "CALL_THREAD_MESSAGE_FUNCTION",
+        "MEDIA_ADMISSION_RESOLVER",
     } <= names
 
 

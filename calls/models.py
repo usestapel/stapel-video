@@ -129,6 +129,19 @@ def room_name_for(call_id) -> str:
     return f"call-{call_id}"
 
 
+#: Which columns are about which party. They go when that person does.
+PARTY_COLUMNS = {
+    "caller": ("caller_session", "client_call_id"),
+    "callee": ("answered_session",),
+}
+
+
+def forget_deleted_party(collector, field, sub_objs, using):
+    """``on_delete`` of a party: ``SET_NULL``, for everything about them."""
+    for name in (field.name, *PARTY_COLUMNS[field.name]):
+        collector.add_field_update(field.model._meta.get_field(name), None, sub_objs)
+
+
 class Call(models.Model):
     """One person ringing one other person.
 
@@ -136,7 +149,9 @@ class Call(models.Model):
     (library-standard §3.8): ``thread_key`` is the chat conversation this call
     hangs off and this module never resolves, parses or joins on it. The two
     parties ARE FKs, because they are ``settings.AUTH_USER_MODEL`` — the one
-    model this library is allowed to point at.
+    model this library is allowed to point at. Either is NULL once that person's
+    account was erased; the call stays, for the other one. With both NULL it is
+    only the name of a media room that is still to be deleted, and then goes.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -149,12 +164,16 @@ class Call(models.Model):
 
     caller = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        on_delete=forget_deleted_party,
         related_name="video_calls_made",
     )
     callee = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        on_delete=forget_deleted_party,
         related_name="video_calls_received",
     )
 
@@ -202,6 +221,10 @@ class Call(models.Model):
     #: call that is already answered. NULL when the client sent none.
     answered_session = models.CharField(max_length=255, null=True, blank=True)
 
+    #: The ``client_session_id`` that placed the call: the caller's side of
+    #: ``answered_session``. NULL when the client sent none.
+    caller_session = models.CharField(max_length=255, null=True, blank=True)
+
     #: The start of the open reconnect window: when the media room was last
     #: reported short of a party. NULL while both are there. The call ends
     #: when ``CALL_RECONNECT_GRACE_SECONDS`` pass and the room is still short.
@@ -210,6 +233,14 @@ class Call(models.Model):
     #: ``remote_left`` when the media server reported the departure,
     #: ``reconciled`` when the sweeper noticed it.
     peer_left_reason = models.CharField(max_length=16, null=True, blank=True)
+
+    #: When the media room of a finished call was deleted. NULL on a finished
+    #: call means it was not yet, and the call sweep tries again.
+    media_closed_at = models.DateTimeField(null=True, blank=True)
+    #: Not before this moment: when a deletion failed, some time ahead; when
+    #: somebody joined the finished call's room, that moment. A deletion that was
+    #: running while this changed records no result.
+    media_retry_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         app_label = "video"
@@ -277,8 +308,8 @@ class Call(models.Model):
 
     def other_party_id(self, user_id):
         """The id of whichever party ``user_id`` is not, or None for a
-        stranger. Used to address the peer's own frames without every caller
-        re-writing the same ternary."""
+        stranger and where the other account is gone. Used to address the
+        peer's own frames without every caller re-writing the same ternary."""
         user_id = str(user_id)
         if str(self.caller_id) == user_id:
             return self.callee_id
@@ -287,15 +318,20 @@ class Call(models.Model):
         return None
 
     def involves(self, user_id) -> bool:
-        return self.other_party_id(user_id) is not None
+        # Not "has another party": that one's account may be gone.
+        return str(user_id) in {
+            str(uid) for uid in (self.caller_id, self.callee_id) if uid is not None
+        }
 
 
 __all__ = [
     "LIVE_STATES",
+    "PARTY_COLUMNS",
     "TERMINAL_STATES",
     "Call",
     "CallEndReason",
     "CallMedia",
     "CallState",
+    "forget_deleted_party",
     "room_name_for",
 ]

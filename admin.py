@@ -12,6 +12,7 @@ staffer editing one by hand is a silent restatement of a closed period.
 """
 from django.contrib import admin
 
+from . import services
 from .models import ParticipantSpan, Room, RoomParticipant
 
 
@@ -28,6 +29,15 @@ class RoomParticipantAdmin(admin.ModelAdmin):
     list_display = ("room", "user", "status", "role", "joined_at")
     list_filter = ("status", "role")
     raw_id_fields = ("room", "user")
+    actions = ("clear_denial",)
+
+    @admin.action(
+        permissions=["change"],
+        description="Take back a removal or denial (the room's rules decide the next join)",
+    )
+    def clear_denial(self, request, queryset):
+        cleared = services.clear_denials(queryset)
+        self.message_user(request, f"Taken back for {cleared} participant(s).")
 
 
 @admin.register(ParticipantSpan)

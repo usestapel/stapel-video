@@ -24,6 +24,7 @@ from ..errors import (
     ERR_409_CALL_BUSY,
     ERR_409_CALL_KEY_REUSED,
     ERR_409_CALL_NOT_ACCEPTED,
+    ERR_409_CALL_OTHER_SESSION,
     ERR_409_CALL_STATE,
     ERR_503_CALL_PROVIDER,
 )
@@ -54,8 +55,8 @@ def call_to_dto(call) -> CallResponse:
     return CallResponse(
         id=str(call.id),
         thread_key=call.thread_key,
-        caller_id=str(call.caller_id),
-        callee_id=str(call.callee_id),
+        caller_id=str(call.caller_id or ""),
+        callee_id=str(call.callee_id or ""),
         room_name=call.room_name,
         media=call.media,
         state=call.state,
@@ -314,6 +315,11 @@ class CallTokenView(_CallActionView):
     The callee of a call that is still ringing gets 409
     ``video_call_not_accepted``: their first token comes from ``accept``. The
     caller already holds one from ``POST /calls`` and may renew it.
+
+    A party naming another ``client_session_id`` than the one that placed or
+    accepted the call gets 409 ``video_call_other_session``: the call is still on,
+    and stays on that device. Without one, or when the call or ``accept`` named
+    none, the token is minted. A client keeps its session id across restarts.
     """
 
     request_serializer_class = CallSessionRequestSerializer
@@ -333,6 +339,8 @@ class CallTokenView(_CallActionView):
             )
         except services.CallNotAccepted:
             return StapelErrorResponse(409, ERR_409_CALL_NOT_ACCEPTED)
+        except services.CallHeldElsewhere:
+            return StapelErrorResponse(409, ERR_409_CALL_OTHER_SESSION)
         except services.InvalidCallState:
             return StapelErrorResponse(409, ERR_409_CALL_STATE)
         except services.CallProviderUnavailable:

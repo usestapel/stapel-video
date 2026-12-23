@@ -154,6 +154,7 @@ class TestErasure:
             "rooms": 1,
             "participations": 1,
             "presence_spans": 2,
+            "calls": 0,
         }
 
         assert not Room.objects.filter(id=mine.id).exists()
@@ -222,7 +223,9 @@ class TestErasure:
             if call.args[0] == "gdpr.section.erased"
         ]
         first, second = receipts
-        assert first["counts"] == {"rooms": 1, "participations": 1, "presence_spans": 2}
+        assert first["counts"] == {
+            "rooms": 1, "participations": 1, "presence_spans": 2, "calls": 0,
+        }
         # A span already pseudonymized is not pseudonymized again — a second
         # digest for one subject would split their history in two.
         assert set(second["counts"].values()) == {0}

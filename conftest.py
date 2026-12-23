@@ -1,4 +1,7 @@
 def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "postgres: needs row locks, concurrent writers or real index builds"
+    )
     from django.conf import settings
     if not settings.configured:
         # Single source of truth for this block lives in _codegen_settings.py so
@@ -16,28 +19,33 @@ def pytest_configure(config):
 
 import pytest  # noqa: E402
 
-#: The skip reason of every test that needs row locks and concurrent writers.
-#: The same rule and the same words as stapel-core's own suite.
-POSTGRES_ONLY_REASON = "needs a real Postgres"
+
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("postgres"):
+        from django.db import connection
+
+        if connection.vendor != "postgresql":
+            pytest.skip("needs a real Postgres (STAPEL_TEST_DATABASE_URL)")
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
-    """With STAPEL_TEST_DATABASE_URL set, a PostgreSQL-only test that skips
-    is an error: the PostgreSQL job cannot go green by not running them."""
+    """With STAPEL_TEST_DATABASE_URL set, a ``postgres`` test that skips, for
+    whatever reason, is an error: the PostgreSQL job cannot go green by not
+    running them."""
     import os
 
     outcome = yield
     report = outcome.get_result()
-    if not report.skipped or not os.environ.get("STAPEL_TEST_DATABASE_URL"):
-        return
-    longrepr = report.longrepr
-    reason = longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else str(longrepr)
-    if POSTGRES_ONLY_REASON in str(reason):
+    if (
+        report.skipped
+        and item.get_closest_marker("postgres")
+        and os.environ.get("STAPEL_TEST_DATABASE_URL")
+    ):
         report.outcome = "failed"
         report.longrepr = (
             "a PostgreSQL-only test was skipped although STAPEL_TEST_DATABASE_URL "
-            f"is set: {reason}"
+            f"is set: {report.longrepr}"
         )
 
 
@@ -103,18 +111,35 @@ def presence_events():
 
 
 @pytest.fixture(autouse=True)
+def _background_work_runs_inline(monkeypatch):
+    """A thread has a database connection of its own and would not see the
+    test's transaction. The tests about the thread put the real one back."""
+    from stapel_video import webhook_health
+    from stapel_video.calls import media_room
+
+    monkeypatch.setattr(media_room, "_start", lambda work: work())
+    monkeypatch.setattr(webhook_health, "_later", lambda seconds, work: None)
+
+
+@pytest.fixture(autouse=True)
 def _clean_provider_state():
     """The FakeProvider keeps its call log and its fake roster on the CLASS
     (tests read it without owning the instance the seam built), so a leftover
     room roster would make the sweeper's behaviour depend on test order."""
     from stapel_video.tests.fakeprovider import FakeProvider
 
+    from stapel_video import admission, webhook_health
+
+    admission._logged.clear()
+    webhook_health._forget_rejections()
     FakeProvider.live = {}
     FakeProvider.call_mints = []
     FakeProvider.call_rooms = []
+    FakeProvider.deletions = []
     FakeProvider.mints = []
     FakeProvider.client_url_value = "wss://fake.example/rtc"
     yield
     FakeProvider.live = {}
     FakeProvider.call_mints = []
     FakeProvider.call_rooms = []
+    FakeProvider.deletions = []

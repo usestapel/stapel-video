@@ -12,8 +12,8 @@ class CallResponse:
     Attributes:
         id: Call id (UUID).
         thread_key: The chat conversation this call hangs off, echoed back.
-        caller_id: Who rang.
-        callee_id: Who was rung.
+        caller_id: Who rang. "" once that account was erased.
+        callee_id: Who was rung. "" once that account was erased.
         room_name: The provider room ref (``call-<id>``) — the name the
             client hands to the media SDK.
         media: audio / video — what the caller asked for.

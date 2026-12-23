@@ -23,6 +23,27 @@ class VideoConfig(AppConfig):
         if not any(p.section == "video" for p in gdpr_registry.providers):
             gdpr_registry.register(VideoGDPRProvider())
 
+        # A host that deletes a user row directly: their live call ends, and a
+        # call neither party is left in goes, as in an erasure. Under whatever
+        # class the row was loaded, also one defined after this.
+        from django.apps import apps
+        from django.db.models.signals import class_prepared
+
+        from .calls.parties import watch_user_model
+
+        for model in apps.get_models():
+            watch_user_model(model)
+        class_prepared.connect(
+            watch_user_model, dispatch_uid="stapel_video.watch_user_model"
+        )
+
+        # Whether the media server's webhooks arrive, on /api/health/.
+        from stapel_core.django.monitoring.health import register_dependency_check
+
+        from .webhook_health import probe
+
+        register_dependency_check("video_webhooks", probe)
+
         # The erasure protocol (stapel-gdpr 0.5.0+), implemented once in
         # stapel-core: gdpr.erasure.requested -> erase -> gdpr.section.erased
         # with a deterministic receipt inside the erase's transaction, plus

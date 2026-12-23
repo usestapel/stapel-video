@@ -425,11 +425,27 @@
     "owner": "stapel_video"
   },
   {
+    "code": "error.409.video_call_other_session",
+    "status": 409,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "This call is held on another device",
+    "owner": "stapel_video"
+  },
+  {
     "code": "error.409.video_call_state",
     "status": 409,
     "params": [],
     "remediation": "fix_input",
     "en": "This call is no longer in a state that allows this",
+    "owner": "stapel_video"
+  },
+  {
+    "code": "error.409.video_join_interrupted",
+    "status": 409,
+    "params": [],
+    "remediation": "retry",
+    "en": "Your place in this room changed meanwhile. Join again",
     "owner": "stapel_video"
   },
   {

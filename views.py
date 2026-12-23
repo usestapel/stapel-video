@@ -6,6 +6,11 @@ The participants listing uses stapel-core's ``AnchorPagination`` (limit/offset
 is forbidden shelf-wide). The webhook ingress is unauthenticated — the provider
 signs it, and ``services.handle_webhook`` verifies the signature.
 """
+import logging
+
+from django.db import transaction
+from django.http import HttpResponse
+from django.utils.decorators import method_decorator
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import permissions, status
 from rest_framework.throttling import ScopedRateThrottle
@@ -18,6 +23,7 @@ from stapel_core.django.api.permissions import (
 )
 
 from . import services
+from .admission import RemovalFailed, _no_method_named, verdict_for_request
 from .dto import (
     AdmitResponse,
     DenyResponse,
@@ -39,11 +45,12 @@ from .errors import (
     ERR_404_PARTICIPANT_NOT_FOUND,
     ERR_404_ROOM_NOT_FOUND,
     ERR_404_SCOPE_NOT_FOUND,
+    ERR_409_JOIN_INTERRUPTED,
 )
 from .ice import ice_servers_for
-from .models import AccessLevel, ParticipantRole
+from .models import AccessLevel, ParticipantRole, ParticipantStatus
 from .providers import VideoProviderError
-from .scope import get_scope_provider
+from .scope import resolve_scope_key
 from .serializers import (
     WebhookAckSerializer,
     AdmitResponseSerializer,
@@ -56,6 +63,8 @@ from .serializers import (
     RoomResponseSerializer,
     ScopeUsageResponseSerializer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ParticipantAnchorPagination(AnchorPagination):
@@ -110,13 +119,15 @@ def _is_participant(room, user) -> bool:
 
     A join code circulates: it is an invitation to ASK, never proof of
     belonging. Anything that names other people or names the tenant is gated
-    on this, not on holding the code.
+    on this, not on holding the code. A row that refuses them is no belonging.
     """
     if user is None or not getattr(user, "is_authenticated", False):
         return False
     if room.created_by_id == user.pk:
         return True
-    return room.participants.filter(user_id=user.pk).exists()
+    return room.participants.filter(user_id=user.pk).exclude(
+        status=ParticipantStatus.DENIED
+    ).exists()
 
 
 def room_to_dto(room, *, reveal_scope: bool = True) -> RoomResponse:
@@ -189,7 +200,7 @@ class RoomListCreateView(SerializerSeamMixin, APIView):
         access_level = data.access_level
         if access_level is not None and access_level not in AccessLevel.values:
             return StapelErrorResponse(400, ERR_400_INVALID_ACCESS_LEVEL)
-        scope_key = get_scope_provider().resolve(request)
+        scope_key = resolve_scope_key(request)
         room = services.create_room(
             request.user,
             scope_key=scope_key,
@@ -253,9 +264,12 @@ class RoomJoinView(SerializerSeamMixin, APIView):
             return StapelErrorResponse(404, ERR_404_ROOM_NOT_FOUND)
         ser = self.get_request_serializer_class()(data=request.data or {})
         ser.is_valid(raise_exception=True)
-        result = services.join_room(
-            request.user, room, request, ser.validated_data.client_session_id
-        )
+        try:
+            result = services.join_room(
+                request.user, room, request, ser.validated_data.client_session_id
+            )
+        except services.JoinInterrupted:
+            return StapelErrorResponse(409, ERR_409_JOIN_INTERRUPTED)
         if result["status"] == "denied":
             return StapelErrorResponse(403, ERR_403_JOIN_DENIED)
         response_cls = self.get_response_serializer_class()
@@ -524,6 +538,86 @@ def _months(raw) -> int:
     return value
 
 
+# Not atomic: opening a transaction on a dead database would be a 500.
+@method_decorator(transaction.non_atomic_requests, name="dispatch")
+@extend_schema(tags=["Video"])
+class MediaAdmissionView(APIView):
+    """``GET /video/api/v1/media/admission`` — may this media connection open?
+
+    Asked by the reverse proxy in front of the media server, once per connection
+    (nginx ``auth_request``), not by clients. ``X-Original-URI`` carries the
+    original request target with its query and ``X-Original-Authorization`` the
+    original header; the signed media token in either is the only credential
+    read.
+
+    204 lets the connection through. 403 refuses it, also when no token was
+    presented at all, and any method but GET, of this request or of the original one
+    (``X-Original-Method``): the media server reads a token from a form body, which
+    is not seen here. 503 means there is no verdict, also when the proxy did not name
+    the original method: a client may retry it, and stops on a 403. The body is
+    always empty.
+
+    The request headers hold a live credential, so Django's own report of a 4xx or
+    5xx, which passes the request on to loggers and mail, is switched off. What is
+    worth knowing is logged by :mod:`stapel_video.admission`, without the token.
+    """
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes: list = []
+    # Every request comes from the proxy's own address; limit it at the proxy.
+    throttle_classes: list = []
+
+    def perform_content_negotiation(self, request, force=False):
+        # The proxy forwards the client's Accept; there is no body to negotiate.
+        return super().perform_content_negotiation(request, force=True)
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("X-Original-URI", str, OpenApiParameter.HEADER, required=True),
+            OpenApiParameter(
+                "X-Original-Authorization", str, OpenApiParameter.HEADER,
+                description=(
+                    "Always forwarded by the proxy; absent only when the client "
+                    "sent no Authorization header."
+                ),
+            ),
+            OpenApiParameter(
+                "X-Original-Method", str, OpenApiParameter.HEADER, required=True,
+                description=(
+                    "The original request's method; anything but GET is refused, "
+                    "and without it there is no verdict (503)."
+                ),
+            ),
+        ],
+        responses={204: None, 403: None, 503: None},
+    )
+    def get(self, request):  # noqa: R007
+        method = request.META.get("HTTP_X_ORIGINAL_METHOD")
+        if not method:
+            return self._answer(_no_method_named())
+        if method.upper() != "GET":
+            return self._answer(False)
+        return self._answer(verdict_for_request(
+            request.META.get("HTTP_X_ORIGINAL_URI"),
+            request.META.get("HTTP_X_ORIGINAL_AUTHORIZATION"),
+            request.META.get("HTTP_AUTHORIZATION"),
+        ))
+
+    def http_method_not_allowed(self, request, *args, **kwargs):
+        return self._answer(False)
+
+    head = options = http_method_not_allowed
+
+    @staticmethod
+    def _answer(verdict):
+        response = HttpResponse(
+            status={True: 204, False: 403, None: 503}[verdict],
+            headers={"Cache-Control": "no-store"},
+        )
+        response._has_been_logged = True  # read by django.utils.log.log_response
+        return response
+
+
 @extend_schema(tags=["Video"])
 class WebhookIngressView(APIView):
     """Provider webhook ingress (unauthenticated — the provider signs it).
@@ -542,4 +636,9 @@ class WebhookIngressView(APIView):
             parsed = services.handle_webhook(request.body, auth_header)
         except VideoProviderError:
             return StapelErrorResponse(400, ERR_400_INVALID_WEBHOOK)
+        except RemovalFailed as exc:
+            # Answered, not raised: what the handler recorded stays under
+            # ATOMIC_REQUESTS. The 500 asks the media server to deliver it again.
+            logger.error("video: %s", exc)
+            return HttpResponse(status=500)
         return StapelResponse({"event": parsed.get("event"), "ok": True})  # noqa: R006

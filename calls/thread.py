@@ -51,13 +51,16 @@ def call_body(call) -> str:
     """The message body for a finished call, or "" when it deserves none.
 
     A call that gave way to a simultaneous one gets none: the call that stood
-    writes the line for both.
+    writes the line for both. One that ended before it was answered was missed,
+    whoever gave up, as the ``call.missed`` notification says.
     """
     if call.end_reason == CallEndReason.GLARE:
         return ""
     marker = _MARKERS.get(call.state)
     if marker is None:
         return ""
+    if marker == MARKER_ENDED and call.answered_at is None:
+        return MARKER_MISSED
     if marker == MARKER_ENDED:
         return f"{MARKER_ENDED}:{call.duration_seconds}"
     return marker

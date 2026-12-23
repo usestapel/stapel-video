@@ -21,6 +21,8 @@ cannot run with; W-level for entries that only degrade lazily.
 - USAGE_AUTHORIZER unimportable / not callable -> E (the per-scope usage read
   would 500 behind its own authorization gate, in exactly the deployment
   shape — no workspaces — where that fallback is the only authority).
+- An authorization callable that is async, a class or a generator -> E (only a
+  literal ``True`` authorizes, so it would refuse everybody).
 - The presence sweeper / span retention not scheduled in a deployment that
   drives a beat schedule -> W. Both are jobs whose absence is invisible:
   unswept spans stay open and keep counting, unpurged spans just accumulate.
@@ -283,6 +285,142 @@ def check_usage_authorizer(app_configs, **kwargs):
 
 
 @checks.register(checks.Tags.compatibility)
+def check_authorization_callables(app_configs, **kwargs):
+    """E013: a callable that decides access can never answer ``True``.
+
+    Only a literal ``True`` authorizes (:mod:`stapel_video.strict`), so an
+    ``async def``, a class or a generator function refuses everybody. Covers
+    ``CALL_AUTHORIZER``, ``MEDIA_ADMISSION_RESOLVER`` (which would never reach a
+    verdict instead), ``USAGE_AUTHORIZER`` (whose import is E011's) and the
+    ``is_member`` and ``resolve`` methods of ``SCOPE_PROVIDER`` (E003/E004 cover
+    the provider itself).
+
+    What it cannot see: what a plain function returns.
+    """
+    from .conf import video_settings
+    from .strict import why_never_true
+
+    problems = []
+    for key in ("CALL_AUTHORIZER", "MEDIA_ADMISSION_RESOLVER"):
+        try:
+            reason = why_never_true(getattr(video_settings, key))
+        except Exception as exc:
+            reason = f"could not be imported: {exc}"
+        problems.append((f"STAPEL_VIDEO['{key}']", reason))
+    try:
+        authorizer = video_settings.USAGE_AUTHORIZER
+    except Exception:
+        authorizer = None
+    if callable(authorizer):
+        problems.append(("STAPEL_VIDEO['USAGE_AUTHORIZER']", why_never_true(authorizer)))
+    try:
+        provider = video_settings.SCOPE_PROVIDER
+    except Exception:
+        provider = None
+    for method in ("is_member", "resolve"):
+        if hasattr(provider, method):
+            problems.append((
+                f"STAPEL_VIDEO['SCOPE_PROVIDER'].{method}",
+                why_never_true(getattr(provider, method)),
+            ))
+    return [
+        checks.Error(
+            f"{where} {reason}. Its answer decides access and only a plain "
+            "value counts, so nobody would get in.",
+            hint="Point it at a plain (not async) function that returns a bool "
+            "(for resolve, a string).",
+            id="stapel_video.E013",
+        )
+        for where, reason in problems
+        if reason
+    ]
+
+
+@checks.register(checks.Tags.compatibility)
+def check_media_boundary(app_configs, **kwargs):
+    """W011: an issued media token outlives a removal, and nothing here says so.
+
+    The media server accepts a token until it expires, also after the participant
+    was removed or the room deleted. ``MEDIA_BOUNDARY`` declares what refuses it.
+    W011 while it is undeclared, E012 for a value that is none of the four, and
+    the information I001 for ``accepted_none``, so the choice stays visible.
+
+    What it cannot see: whether the proxy really asks, and whether the media
+    server's signalling port can be reached around it.
+    """
+    from .admission import MEDIA_BOUNDARIES
+    from .conf import video_settings
+
+    boundary = video_settings.MEDIA_BOUNDARY
+    if boundary not in MEDIA_BOUNDARIES:
+        return [
+            checks.Error(
+                f"STAPEL_VIDEO['MEDIA_BOUNDARY'] is {boundary!r}, not one of "
+                f"{list(MEDIA_BOUNDARIES)}.",
+                id="stapel_video.E012",
+            )
+        ]
+    gap = (
+        "a person removed with services.remove_participant, or whose call ended, can connect "
+        "again with the media token they already hold, until it expires."
+    )
+    if boundary == "accepted_none":
+        return [
+            checks.Info(
+                f"STAPEL_VIDEO['MEDIA_BOUNDARY'] accepts that {gap}",
+                id="stapel_video.I001",
+            )
+        ]
+    if boundary:
+        return _check_resolver_knows_the_rooms(boundary)
+    return [
+        checks.Warning(
+            f"STAPEL_VIDEO['MEDIA_BOUNDARY'] is not set: {gap}",
+            hint=(
+                "Have the reverse proxy ask GET /video/api/v1/media/admission "
+                "and set 'proxy'; or 'webhook' to remove them after they join; "
+                "or 'accepted_none' to state that this is accepted. See "
+                "MODULE.md, Media boundary."
+            ),
+            id="stapel_video.W011",
+        )
+    ]
+
+
+def _check_resolver_knows_the_rooms(boundary) -> list:
+    """W012: the boundary is on, the host has its own rooms, and the default
+    resolver reads this module's.
+
+    The host saying so is ``LIVE_ROOMS_PROVIDER``. A host that only calls the
+    provider and set neither cannot be seen from here.
+    """
+    from .admission import admitted_by_rows
+    from .conf import video_settings
+    from .live_rooms import DefaultLiveRoomsProvider
+
+    try:
+        rooms = video_settings.LIVE_ROOMS_PROVIDER
+        resolver = video_settings.MEDIA_ADMISSION_RESOLVER
+    except Exception:
+        return []  # E006 and E013 report these
+    if resolver is not admitted_by_rows:
+        return []
+    if issubclass(rooms if isinstance(rooms, type) else type(rooms), DefaultLiveRoomsProvider):
+        return []
+    return [
+        checks.Warning(
+            f"STAPEL_VIDEO['MEDIA_BOUNDARY'] is {boundary!r} and LIVE_ROOMS_PROVIDER "
+            "names rooms of this host's own, which the default "
+            "MEDIA_ADMISSION_RESOLVER does not know: the proxy check refuses "
+            "everybody in them, and the webhook line protects none of them.",
+            hint="Point STAPEL_VIDEO['MEDIA_ADMISSION_RESOLVER'] at a function over "
+                 "those rooms. See MODULE.md, Media boundary.",
+            id="stapel_video.W012",
+        )
+    ]
+
+
+@checks.register(checks.Tags.compatibility)
 def check_presence_sweep_is_scheduled(app_configs, **kwargs):
     """W003: nothing in the beat schedule reconciles open presence spans.
 
@@ -525,6 +663,30 @@ def check_reconnect_window_has_a_sweeper(app_configs, **kwargs):
     ]
 
 
+@checks.register(checks.Tags.compatibility)
+def check_a_dropped_connection_ends_a_call(app_configs, **kwargs):
+    """I002: one reported departure ends a call and deletes its room.
+
+    The default, and right for a host that wants it. Said because a page reload
+    sends the same event, and both parties are then disconnected at once.
+    """
+    from .calls.services import reconnect_grace_seconds
+
+    if _no_call_can_be_placed() or reconnect_grace_seconds():
+        return []
+    return [
+        checks.Info(
+            "CALL_RECONNECT_GRACE_SECONDS is 0: a page reload or a network change "
+            "of one party ends the call and disconnects the other.",
+            hint=(
+                "20 gives them time to come back; it needs the call sweep "
+                "scheduled more often than that (stapel_video.W009)."
+            ),
+            id="stapel_video.I002",
+        )
+    ]
+
+
 #: The first stapel-notifications that honours ``dedup_key`` on a request.
 NOTIFICATIONS_DEDUP_SINCE = (0, 29)
 
@@ -539,14 +701,16 @@ def check_notifications_deduplicates_the_ring(app_configs, **kwargs):
 
     The request crosses the bus, so this package neither imports nor requires
     the consumer. Its version is visible only where both are installed in one
-    environment; a consumer that runs elsewhere is not checked.
+    environment; a consumer that runs elsewhere is not checked. Silent where no
+    call can be placed: a host that uses only rooms never routed the Function the
+    default ``CALL_AUTHORIZER`` asks.
     """
     import re
     from importlib import metadata
 
     from .conf import video_settings
 
-    if not video_settings.CALL_NOTIFY_ON_RING:
+    if not video_settings.CALL_NOTIFY_ON_RING or _no_call_can_be_placed():
         return []
     try:
         installed = metadata.version("stapel-notifications")
@@ -559,10 +723,30 @@ def check_notifications_deduplicates_the_ring(app_configs, **kwargs):
         checks.Warning(
             f"stapel-notifications {installed} ignores dedup_key, so a retried "
             "POST /calls can push the same incoming call to a phone twice.",
-            hint="Upgrade stapel-notifications to 0.29.0 or later.",
+            hint=(
+                "Upgrade stapel-notifications: 0.29.0 honours dedup_key, and "
+                "0.36.1, the recommended one, also keeps two notification types "
+                "of one event apart."
+            ),
             id="stapel_video.W010",
         )
     ]
+
+
+def _no_call_can_be_placed() -> bool:
+    """The default authorizer refuses every call it cannot ask about."""
+    from stapel_core.comm import function_unreachable_reason
+
+    from .calls.authorize import thread_participants
+    from .conf import video_settings
+
+    try:
+        if video_settings.CALL_AUTHORIZER is not thread_participants:
+            return False
+        name = (video_settings.CALL_PARTICIPANTS_FUNCTION or "").strip()
+        return not name or bool(function_unreachable_reason(name))
+    except Exception:
+        return False  # E013 reports an authorizer that cannot be imported
 
 
 @checks.register(checks.Tags.compatibility)

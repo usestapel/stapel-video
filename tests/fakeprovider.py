@@ -15,9 +15,11 @@ from datetime import datetime, timezone
 
 from stapel_video.providers.base import (
     METADATA_SCOPE_KEY,
+    METADATA_USER_ID,
     VideoProvider,
     VideoProviderError,
     split_identity,
+    stated_user,
 )
 
 
@@ -40,6 +42,10 @@ def _participant(raw):
         "identity": identity,
         "user_id": user_id,
         "connection_id": connection_id,
+        "kind": raw.get("kind"),
+        "stated_user_id": stated_user(
+            identity, _metadata(raw.get("metadata")).get(METADATA_USER_ID)
+        ),
         "name": str(raw.get("name") or ""),
         "joined_at": _epoch(raw.get("joined_at")),
         # The scope echo, read out of the same per-connection metadata blob
@@ -49,17 +55,17 @@ def _participant(raw):
     }
 
 
-def _scope_key(metadata):
-    if not metadata:
-        return None
+def _metadata(metadata):
     if isinstance(metadata, str):
         try:
             metadata = json.loads(metadata)
         except ValueError:
-            return None
-    if not isinstance(metadata, dict):
-        return None
-    value = metadata.get(METADATA_SCOPE_KEY)
+            return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _scope_key(metadata):
+    value = _metadata(metadata).get(METADATA_SCOPE_KEY)
     return str(value) if value else None
 
 
@@ -83,6 +89,8 @@ class FakeProvider(VideoProvider):
     #: Every ``ensure_call_room`` call, as (room_ref, max_participants,
     #: empty_timeout_seconds).
     call_rooms: list = []
+    #: Every room ``delete_room`` was asked to delete.
+    deletions: list = []
     #: What ``client_url`` answers.
     client_url_value: str = "wss://fake.example/rtc"
     #: room_ref -> metadata dict, for the metadata pair.
@@ -138,6 +146,10 @@ class FakeProvider(VideoProvider):
             (provider_room_ref, max_participants, empty_timeout_seconds)
         )
         return provider_room_ref
+
+    def delete_room(self, provider_room_ref) -> None:
+        FakeProvider.deletions.append(provider_room_ref)
+        FakeProvider.live.pop(provider_room_ref, None)
 
     def mint_call_token(
         self,

@@ -137,6 +137,21 @@
         "summary": "Off by default: somebody with the app open anywhere gets the in-app ring and no push, so a forgotten desktop tab keeps their phone silent. Turn it on and every ring also asks for a push, at the price of a notification beside a call screen that is already ringing.",
         "business_label": "Whether the phone rings while another device is open"
       }
+    },
+    {
+      "key": "MEDIA_BOUNDARY",
+      "kind": "enum",
+      "default": "",
+      "group": "video.admission",
+      "gates": {
+        "operations": [],
+        "co_gates": [],
+        "behavior": "proxy: needs the proxy to ask GET /video/api/v1/media/admission and the media server's signalling port to be unreachable from outside; also removes a refused join as webhook does. webhook: removal on participant_joined; needs working webhooks; a mitigation, not a boundary. accepted_none and empty: no enforcement."
+      },
+      "curated": {
+        "summary": "Whether somebody who was removed, or whose call ended, can connect again with the media token they still hold. The media server lets them until the token expires (an hour by default). \"proxy\" closes it: the reverse proxy asks this service before every media connection. \"webhook\" removes them moments after they are back in. \"accepted_none\" states that nothing stops them and that is fine. Empty (default) means undeclared, with a warning at boot.",
+        "business_label": "What keeps a removed person out of a call"
+      }
     }
   ],
   "extension_points": [
@@ -211,6 +226,11 @@
       "summary": "Swap the rule for who may ring whom. The default reads conversation membership through CALL_PARTICIPANTS_FUNCTION (a comm Function NAME, not an import) and refuses everything it cannot verify; a deployment with no conversation layer points this at its own callable rather than getting an open default."
     },
     {
+      "name": "MEDIA_ADMISSION_RESOLVER",
+      "kind": "dotted_path",
+      "summary": "Who may open a media connection right now: (grant: MediaGrant) -> True (let in), False (refuse) or None (no verdict, answered 503). The default reads this module's own calls and rooms; a host with its own rooms points it at its own rows and compares people with grant.belongs_to(user_id)."
+    },
+    {
       "name": "CALL_THREAD_MESSAGE_FUNCTION",
       "kind": "comm_function",
       "summary": "The comm Function a finished call writes its system line through («Call · 3:12», «Missed call», «Declined») — `chat.post_system_message` by default, reached by name so this module imports no chat model. Empty turns the line off for a deployment with no conversations."
@@ -227,6 +247,30 @@
     }
   ],
   "surface": [
+    {
+      "name": "admitted_by_rows",
+      "kind": "gate_function",
+      "path": "stapel_video.admission.admitted_by_rows",
+      "intent": "The default media admission rule: in a live call, the caller and a callee who accepted; in a room, whoever was admitted, including somebody who left. Fall back to it from a host resolver for the rooms this module owns."
+    },
+    {
+      "name": "enforce_on_join",
+      "kind": "gate_function",
+      "path": "stapel_video.admission.enforce_on_join",
+      "intent": "Remove a refused participant when participant_joined is reported (MEDIA_BOUNDARY webhook or proxy). services.handle_webhook already calls it; a host that ends webhooks in its own view must."
+    },
+    {
+      "name": "verdict_for",
+      "kind": "gate_function",
+      "path": "stapel_video.admission.verdict_for",
+      "intent": "May the holder of this MediaGrant connect now: True, False or None (no verdict). Never raises. None is never a refusal: a client stops retrying on a 403."
+    },
+    {
+      "name": "verdict_for_request",
+      "kind": "gate_function",
+      "path": "stapel_video.admission.verdict_for_request",
+      "intent": "The same for the URI and Authorization header a proxy forwards. Finds the one token the media server would read and refuses an ambiguous request; do not parse the query yourself."
+    },
     {
       "name": "notify_user",
       "kind": "gate_function",
@@ -464,6 +508,12 @@
       "intent": "The host's yes, as one operation: flips a waiting participant to admitted, mints that guest's join token and pushes lobby.admitted to the room group. A custom host console or moderation bot calls this instead of writing RoomParticipant.status itself — a bare status write admits nobody, because no token is issued and the waiting client is never told."
     },
     {
+      "name": "clear_denials",
+      "kind": "gate_function",
+      "path": "stapel_video.services.clear_denials",
+      "intent": "Take back mistaken removals or denials in a RoomParticipant queryset; the room's rules decide the next join. The admin action uses it."
+    },
+    {
       "name": "create_room",
       "kind": "factory",
       "path": "stapel_video.services.create_room",
@@ -477,7 +527,7 @@
       "name": "deny_participant",
       "kind": "gate_function",
       "path": "stapel_video.services.deny_participant",
-      "intent": "The host's no, and it is sticky: a denied guest's re-join stays denied rather than returning to the lobby, and lobby.denied goes out to the room group. Call it instead of deleting the participant row — a deleted row comes back as a fresh WAITING arrival on the next join, which is a knock the host has to answer again."
+      "intent": "The host's no, and it is sticky: a denied guest's re-join stays denied rather than returning to the lobby, and lobby.denied goes out to the room group. Somebody admitted before who has another device in the room goes back to 'left' instead and that device stays; remove_participant takes both away. Call it instead of deleting the participant row — a deleted row comes back as a fresh WAITING arrival on the next join, which is a knock the host has to answer again."
     },
     {
       "name": "get_room",
@@ -509,6 +559,21 @@
       "kind": "factory",
       "path": "stapel_video.services.participants_queryset",
       "intent": "The base roster queryset (participants + their users, unfiltered) the shipped anchor-paginated listing is built on — start from it when mounting a roster view of your own so a page stays one query instead of one per participant. It applies no host or scope check: whoever mounts it owns the access decision."
+    },
+    {
+      "name": "presentable_name",
+      "kind": "gate_function",
+      "path": "stapel_video.services.presentable_name",
+      "intent": "A name if others may see it, else \"\": one that contains an e-mail address, a phone number or a UUID, or is the user's id, is none. Call it before handing a name to the provider yourself."
+    },
+    {
+      "name": "remove_participant",
+      "kind": "gate_function",
+      "path": "stapel_video.services.remove_participant",
+      "intent": "Remove a person from a room: stores the refusal (denied, also for somebody without a row; a join does not undo it), then disconnects them. Follows a simultaneous account merge; None: the id held no place, so re-read the participants (an earlier merge may have moved the person). RemovalNotStored: retry. The provider's own remove_participant only disconnects. The caller decides who may. Safe to repeat.",
+      "instead_of": [
+        "stapel_video.providers.VideoProvider.remove_participant"
+      ]
     },
     {
       "name": "start_egress",
@@ -555,7 +620,7 @@
       "intent": "The schedulable form of the sweeper — a plain callable for cron, a Celery task where celery is installed. Nothing else closes a span whose departure webhook was lost."
     }
   ],
-  "operations_total": 15,
+  "operations_total": 16,
   "requires": [
     {
       "module": "stapel-core",

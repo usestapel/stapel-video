@@ -112,6 +112,18 @@ def test_a_cleared_name_propagates_as_the_empty_string(user, other_user):
     assert FakeProvider.renames == [(room.provider_room_ref, str(user.id), "")]
 
 
+@pytest.mark.parametrize("name", [
+    "alice@example.com", "Ann <a@b.io>", "+1 555 010 0123", "{pk}",
+])
+def test_an_address_a_number_or_an_id_is_not_pushed_as_a_name(user, other_user, name):
+    room = services.create_room(other_user, access_level="public")
+    _admit(room, user)
+
+    handle_profile_changed(_event(user.id, name.format(pk=user.pk)))
+
+    assert FakeProvider.renames == [(room.provider_room_ref, str(user.id), "")]
+
+
 def test_an_event_without_a_user_id_is_refused_not_guessed(user, other_user):
     room = services.create_room(other_user, access_level="public")
     _admit(room, user)

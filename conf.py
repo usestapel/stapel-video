@@ -36,6 +36,9 @@ The extension seams (see MODULE.md):
   points this at a ~20-line adapter over the tables it actually writes.
   ``checks.py`` refuses to boot a deployment where the default cannot hold.
 
+- ``MEDIA_ADMISSION_RESOLVER`` — may the holder of this media token connect right
+  now? Yes, no, or no verdict. Asked according to the ``MEDIA_BOUNDARY`` axis.
+
 Two more **config axes** (capability-config.md §16) set room defaults at
 creation time when the client does not specify them:
 
@@ -103,8 +106,8 @@ DEFAULTS = {
     # re-mints it automatically, so a TTL shorter than the longest tolerable
     # call is a call that cannot come back from a tunnel — and the symptom
     # looks like a network fault, not an expiry. The credential's safety
-    # comes from what it grants (one room, publish/subscribe only, a room
-    # capped at two that ends), not from a short clock. `POST
+    # comes from what it grants (one room, publish/subscribe only), not from a
+    # short clock; what stops it after the call is MEDIA_BOUNDARY. `POST
     # /calls/{id}/token` re-mints for a client that wants a fresh one.
     "CALL_TOKEN_TTL_SECONDS": 3600,
     # How often the reconciler expires overdue rings and closes calls whose
@@ -142,7 +145,8 @@ DEFAULTS = {
     # of the thread the call hangs off, read through
     # CALL_PARTICIPANTS_FUNCTION. Fail-closed: no thread, no answer, or no
     # verdict is a refusal. A user id is not a phone number, and without this
-    # the id in a public listing page is a ringer.
+    # the id in a public listing page is a ringer. A plain function; only a
+    # literal True allows (stapel_video.strict).
     "CALL_AUTHORIZER": "stapel_video.calls.authorize.thread_participants",
     # Comm Function that answers "who is in this conversation". A NAME, not
     # an import: the answer comes over the bus from whichever service owns
@@ -218,6 +222,23 @@ DEFAULTS = {
     "LIVEKIT_API_SECRET": "",
     # Join-token time-to-live in seconds.
     "JOIN_TOKEN_TTL_SECONDS": 3600,
+    # ── Who may open a media connection (stapel_video.admission) ──────
+    # AXIS. What refuses somebody who still holds a valid media token after
+    # they were removed or their call ended; the media server does not.
+    #   "proxy"         - the reverse proxy asks GET media/admission first;
+    #   "webhook"       - they are removed after the join is reported;
+    #   "accepted_none" - nothing does, and that is accepted;
+    #   ""              - undeclared: nothing does (stapel_video.W011).
+    "MEDIA_BOUNDARY": "",
+    # Dotted path to `(grant: MediaGrant) -> bool | None`: True lets the
+    # connection in, False refuses it, None (or anything else, or an
+    # exception) is "no verdict", answered 503. The default reads this
+    # module's calls and rooms; a host with its own rooms points it at its own.
+    "MEDIA_ADMISSION_RESOLVER": "stapel_video.admission.admitted_by_rows",
+    # Minutes a handed-out media token may go without any webhook from the media
+    # server before that is reported (stapel_video.webhook_health): by the health
+    # endpoint, the call sweep's log and `video_webhook_status`. 0 = never.
+    "WEBHOOK_SILENCE_MINUTES": 10,
     # ── ICE servers handed to the browser (stapel_video.ice) ──────────
     # Added to the media SDK's ICE configuration via `ice_servers` on every
     # grant. Empty by default: no third-party host is a default. STUN URLs,
@@ -276,7 +297,7 @@ DEFAULTS = {
     # registry in a deployment that cannot ask about mandates at all (no
     # stapel_workspaces, no routed seam). The default is staff-only, because
     # the honest fallback for "nothing here knows who owns this partition" is
-    # the operator, not everyone.
+    # the operator, not everyone. A plain function; only a literal True allows.
     "USAGE_AUTHORIZER": "stapel_video.usage.staff_only_authorizer",
     # DRF rate for the `video-scope-usage` throttle scope, read from THIS
     # namespace: a library does not own the project's DEFAULT_THROTTLE_RATES.
@@ -294,6 +315,7 @@ video_settings = AppSettings(
         "LIVE_ROOMS_PROVIDER",
         "USAGE_AUTHORIZER",
         "CALL_AUTHORIZER",
+        "MEDIA_ADMISSION_RESOLVER",
     ),
     # Keys that must NOT fall back to an environment variable. AppSettings
     # reads os.environ for every key not listed here and hands back the raw

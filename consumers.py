@@ -17,8 +17,8 @@ What is left that is genuinely this module's:
 * **Which stream.** ``video:lobby:<join_code>`` (:mod:`stapel_video.realtime`),
   derived from the URL segment the socket is mounted on.
 * **Who may watch it.** Room membership — the host, or somebody with a
-  participant row (waiting, admitted or denied: a denied guest is told the
-  verdict on the socket they are already holding).
+  participant row that is not a refusal. A denied guest is told the verdict on
+  the socket they are already holding, and cannot open another.
 * **The token redaction.** ``lobby.admitted`` carries a media credential for
   one person; every member of the room is on this stream. The frame reaches
   the addressee with its token and everybody else without it.
@@ -48,19 +48,21 @@ from .realtime import LOBBY_SCOPE, SIGNAL_ADMITTED, STREAM_MODULE, TOKEN_FIELD
 
 
 def _is_member(user_id, join_code: str) -> bool:
-    """Is this user the host of the room, or a participant in it?
+    """Is this user the host of the room, or a participant who is not refused?
 
     Runs in a thread (it touches the ORM). Any answer but a positive one is
     ``False``: an unknown join code, a stranger, a missing user.
     """
-    from .models import Room, RoomParticipant
+    from .models import ParticipantStatus, Room, RoomParticipant
 
     room = Room.objects.filter(join_code=join_code).first()
     if room is None:
         return False
     if room.created_by_id == user_id:
         return True
-    return RoomParticipant.objects.filter(room=room, user_id=user_id).exists()
+    return RoomParticipant.objects.filter(room=room, user_id=user_id).exclude(
+        status=ParticipantStatus.DENIED
+    ).exists()
 
 
 class LobbyConsumer(EphemeralStreamConsumer):

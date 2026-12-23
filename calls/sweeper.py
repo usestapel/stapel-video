@@ -1,6 +1,6 @@
 """The reconciler — what happens to a call nobody reports on.
 
-Four failures, one loop, and each of them is silent without it:
+Five failures, one loop, and each of them is silent without it:
 
 * **A ring nobody answers.** Somebody has to decide the 45 seconds are up.
   Reading a ringing call already transitions it (``services._expire_if_overdue``),
@@ -19,6 +19,11 @@ Four failures, one loop, and each of them is silent without it:
   it, still short once it has passed ends the call as of the departure.
 * **A call nobody hangs up.** Two phones face down on two tables. The media
   server's own empty timeout never fires, because the room is not empty.
+* **A finished call whose media room is still there.** Deleting it failed when
+  the call ended (:mod:`stapel_video.calls.media_room`).
+
+It also logs when the media server's webhooks have stopped arriving
+(:mod:`stapel_video.webhook_health`).
 
 The reconcile arm reads the provider's live roster — the same
 ``list_participants`` the presence sweeper uses, and on the same seam, so a
@@ -33,6 +38,9 @@ from datetime import timedelta
 from django.utils import timezone
 
 from ..providers import VideoProviderError, get_video_provider
+from ..providers.base import is_person
+from ..webhook_health import log_silence
+from .media_room import left_to_the_sweep, sweep_media_rooms
 from .models import Call, CallEndReason, CallState
 from .services import (
     _close_departed,
@@ -44,13 +52,18 @@ from .services import (
 logger = logging.getLogger(__name__)
 
 
+@left_to_the_sweep()
 def sweep_calls(*, now=None) -> dict:
-    """One pass. Returns ``{"expired", "reconciled", "capped", "checked"}``.
+    """One pass. Returns ``{"expired", "reconciled", "capped", "checked",
+    "rooms_deleted"}``.
 
     Counters, not a boolean, because this is the loop an operator reads to
     tell "nothing needed doing" from "nothing is running": a sweeper that has
     reconciled nothing in a week is either a healthy webhook path or a dead
     beat entry, and only the ``checked`` count distinguishes them.
+
+    The rooms of the calls it ends are deleted last, with those left from
+    before, so a media server that is down delays no ring.
     """
     now = now or timezone.now()
     from ..conf import video_settings
@@ -102,8 +115,10 @@ def sweep_calls(*, now=None) -> dict:
         "capped": capped,
         "reconciled": reconciled,
         "checked": checked,
+        "rooms_deleted": sweep_media_rooms(now),
     }
-    if expired or capped or reconciled:
+    log_silence()
+    if expired or capped or reconciled or result["rooms_deleted"]:
         logger.info("video call sweep: %s", result)
     return result
 
@@ -166,13 +181,13 @@ def _reconcile(calls: list, now, *, grace: int | None = None) -> tuple[int, int]
 def _people(provider, call: Call) -> int | None:
     """Different people in the call's room; None when there is no room.
 
-    People, not connections: somebody connected from two devices is still on
-    their own.
+    People, not connections: somebody connected from two devices, or with a
+    recorder, is still on their own.
     """
     live = provider.list_participants(call.room_name)
     if live is None:
         return None
-    return len({p.get("user_id") or p.get("identity") for p in live})
+    return len({p.get("user_id") or p.get("identity") for p in live if is_person(p)})
 
 
 def _parties_by_presence(call: Call) -> int:

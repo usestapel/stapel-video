@@ -205,8 +205,10 @@ def test_metadata_is_always_json_even_without_an_avatar(livekit_provider):
     with_avatar = _minted(livekit_provider, "r", 42, "Alice", "https://a/x.png")
     without = _minted(livekit_provider, "r", 42, "Alice")
     # Never "sometimes absent": every client parses one shape.
-    assert json.loads(with_avatar.metadata) == {"avatar": "https://a/x.png"}
-    assert json.loads(without.metadata) == {"avatar": ""}
+    assert json.loads(with_avatar.metadata) == {
+        "avatar": "https://a/x.png", "stapel_user_id": "42",
+    }
+    assert json.loads(without.metadata) == {"avatar": "", "stapel_user_id": "42"}
 
 
 def test_start_room_egress_posts_composite_request(livekit_provider):
@@ -430,3 +432,70 @@ def test_probe_reachable_never_raises(livekit_provider, monkeypatch):
     monkeypatch.setattr(livekit_provider._fake_requests, "post", _boom)
     # A health probe that can itself throw is not a probe.
     assert livekit_provider.probe_reachable() is False
+
+
+def _told_apart(livekit_provider, user_id, *rows):
+    from stapel_video.providers.livekit import _mine
+
+    return [p["identity"] for p in _mine(list(rows), user_id)]
+
+
+@pytest.fixture
+def text_ids(monkeypatch):
+    """User ids are free text, so one may be the beginning of another."""
+    from django.contrib.auth import get_user_model
+    from django.db import models
+
+    monkeypatch.setattr(get_user_model()._meta, "pk", models.CharField(max_length=64))
+
+
+def test_a_neighbour_whose_id_begins_the_same_is_never_touched(livekit_provider, text_ids):
+    stated = [
+        {"identity": "1_a", "metadata": '{"stapel_user_id": "1"}'},
+        {"identity": "1_5_b", "metadata": '{"stapel_user_id": "1_5"}'},
+    ]
+    assert _told_apart(livekit_provider, "1", *stated) == ["1_a"]
+    assert _told_apart(livekit_provider, "1_5", *stated) == ["1_5_b"]
+    unstated = [{"identity": "1_a"}, {"identity": "1_5_b"}, {"identity": "1"}]
+    assert _told_apart(livekit_provider, "1", *unstated) == ["1_a", "1"]
+    assert _told_apart(livekit_provider, "1_5", *unstated) == ["1_5_b"]
+
+
+def test_a_connection_that_may_be_theirs_is_named_in_the_log(
+    livekit_provider, text_ids, caplog
+):
+    assert _told_apart(livekit_provider, "1", {"identity": "1_5_b"}) == []
+    assert "1_5_b" in caplog.text
+
+
+@pytest.mark.parametrize("key", ["integer", "uuid"])
+def test_an_id_without_the_separator_cannot_be_the_start_of_another(
+    livekit_provider, monkeypatch, key
+):
+    """No user id contains ``_`` here, so the whole rest is the session."""
+    from django.contrib.auth import get_user_model
+    from django.db import models
+
+    field = {"integer": models.BigAutoField(), "uuid": models.UUIDField()}[key]
+    mine, other = {
+        "integer": ("1", "15"),
+        "uuid": ("6f1c1b9e-1f0a-4e0e-9a51-0d5a4b1f7c11", "6f1c1b9e-1f0a-4e0e-9a51-0d5a4b1f7c12"),
+    }[key]
+    monkeypatch.setattr(get_user_model()._meta, "pk", field)
+    rows = [
+        {"identity": f"{mine}_tab_1"}, {"identity": f"{mine}_5_b", "metadata": '{"a": ""}'},
+        {"identity": f"{other}_tab_1"}, {"identity": f"{other}_b"},
+    ]
+    assert _told_apart(livekit_provider, mine, *rows) == [f"{mine}_tab_1", f"{mine}_5_b"]
+
+
+def test_a_key_that_cannot_be_judged_is_left_alone(livekit_provider, monkeypatch):
+    from django.contrib.auth import get_user_model
+    from django.db import models
+
+    class Odd(models.Field):
+        def to_python(self, value):
+            raise RuntimeError
+
+    monkeypatch.setattr(get_user_model()._meta, "pk", Odd())
+    assert _told_apart(livekit_provider, "1", {"identity": "1_5_b"}) == []

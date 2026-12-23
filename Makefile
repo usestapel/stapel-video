@@ -26,6 +26,10 @@ PYTHON ?= python3
 # compressed to a clause — it is the whole reason the re-mint endpoint is
 # there. Trimming it to fit would buy a smaller file and a reimplementation.
 #
+# Raised to 9300 in 0.16.0 for the media boundary: one axis, one seam, one
+# endpoint and the four functions of admission.py, whose intents say why "could
+# not find out" is not a refusal.
+#
 # --budget 8500 was itself raised from 5000 in 0.7.0 (itself raised from the 4000
 # default in 0.6.0, when the presence meter added 14 surface entries to the 11
 # the room lifecycle already had). 0.7.0 adds the scope dimension — six more
@@ -46,7 +50,7 @@ PYTHON ?= python3
 contract:
 	$(PYTHON) -m stapel_video._codegen --out docs
 	$(PYTHON) -m stapel_video._capabilities --out docs
-	$(PYTHON) -m stapel_tools.llms_txt . --out docs --budget 8500
+	$(PYTHON) -m stapel_tools.llms_txt . --out docs --budget 9300
 	$(PYTHON) -m stapel_tools.readme .
 
 # Drift gate: regenerate into a temp dir and diff against the committed docs/*.json.
@@ -54,7 +58,7 @@ contract-check:
 	@tmp=$$(mktemp -d); \
 	$(PYTHON) -m stapel_video._codegen --out "$$tmp" || { rm -rf "$$tmp"; exit 1; }; \
 	$(PYTHON) -m stapel_video._capabilities --out "$$tmp" || { rm -rf "$$tmp"; exit 1; }; \
-	$(PYTHON) -m stapel_tools.llms_txt . --out "$$tmp" --budget 8500 || { rm -rf "$$tmp"; exit 1; }; \
+	$(PYTHON) -m stapel_tools.llms_txt . --out "$$tmp" --budget 9300 || { rm -rf "$$tmp"; exit 1; }; \
 	rc=0; \
 	for f in schema.json schema.v2.json flows.json errors.json capabilities.json llms.txt; do \
 		if ! diff -q "docs/$$f" "$$tmp/$$f" >/dev/null 2>&1; then \

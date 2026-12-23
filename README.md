@@ -26,11 +26,11 @@ pip install stapel-video
 |---|---|
 | Version | `0.15.0` |
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
-| HTTP operations | 15 |
-| Config axes | 9 |
-| Usage surface | 49 |
-| Extension points | 17 |
-| Error codes | 61 |
+| HTTP operations | 16 |
+| Config axes | 10 |
+| Usage surface | 56 |
+| Extension points | 18 |
+| Error codes | 63 |
 | Fleet dependencies | [`stapel-auth`](https://github.com/usestapel/stapel-auth) (optional) · [`stapel-core`](https://github.com/usestapel/stapel-core) · [`stapel-profiles`](https://github.com/usestapel/stapel-profiles) (optional) · [`stapel-recordings`](https://github.com/usestapel/stapel-recordings) (optional) · [`stapel-workspaces`](https://github.com/usestapel/stapel-workspaces) (optional) |
 
 ## Documentation
@@ -116,6 +116,7 @@ application = build_websocket_application(
 | `SCOPE_PROVIDER` | `…scope.DefaultScopeProvider` | scope_key resolution + membership |
 | `DEFAULT_ACCESS_LEVEL` | `restricted` | Access level for a room created without one |
 | `DEFAULT_ADMIT_REQUIRED` | `True` | Whether new rooms start with the lobby on |
+| `MEDIA_BOUNDARY` | `""` | What refuses a removed person who still holds a media token: `proxy`, `webhook` or `accepted_none` |
 | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `""` | Default-provider credentials |
 | `WEBHOOK_HANDLERS` | `{}` | Provider-event → handler, merged over the builtins |
 | `PRESENCE_SWEEP_INTERVAL_SECONDS` | `60` | How often open presence spans are reconciled |
@@ -124,8 +125,9 @@ application = build_websocket_application(
 | `USAGE_AUTHORIZER` | `…usage.staff_only_authorizer` | Fallback gate where there are no workspaces to ask |
 | `USAGE_THROTTLE` | `60/min` | Rate for the `video-scope-usage` throttle scope |
 
-`VIDEO_PROVIDER`, `DEFAULT_ACCESS_LEVEL` and `DEFAULT_ADMIT_REQUIRED` are the
-three CTO-facing config axes surfaced in `docs/capabilities.json`.
+`VIDEO_PROVIDER`, `DEFAULT_ACCESS_LEVEL`, `DEFAULT_ADMIT_REQUIRED`,
+`MEDIA_BOUNDARY` and the call settings are CTO-facing config axes, surfaced in
+`docs/capabilities.json`.
 
 ## Presence metering
 

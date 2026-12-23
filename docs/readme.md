@@ -77,6 +77,7 @@ application = build_websocket_application(
 | `SCOPE_PROVIDER` | `…scope.DefaultScopeProvider` | scope_key resolution + membership |
 | `DEFAULT_ACCESS_LEVEL` | `restricted` | Access level for a room created without one |
 | `DEFAULT_ADMIT_REQUIRED` | `True` | Whether new rooms start with the lobby on |
+| `MEDIA_BOUNDARY` | `""` | What refuses a removed person who still holds a media token: `proxy`, `webhook` or `accepted_none` |
 | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `""` | Default-provider credentials |
 | `WEBHOOK_HANDLERS` | `{}` | Provider-event → handler, merged over the builtins |
 | `PRESENCE_SWEEP_INTERVAL_SECONDS` | `60` | How often open presence spans are reconciled |
@@ -85,8 +86,9 @@ application = build_websocket_application(
 | `USAGE_AUTHORIZER` | `…usage.staff_only_authorizer` | Fallback gate where there are no workspaces to ask |
 | `USAGE_THROTTLE` | `60/min` | Rate for the `video-scope-usage` throttle scope |
 
-`VIDEO_PROVIDER`, `DEFAULT_ACCESS_LEVEL` and `DEFAULT_ADMIT_REQUIRED` are the
-three CTO-facing config axes surfaced in `docs/capabilities.json`.
+`VIDEO_PROVIDER`, `DEFAULT_ACCESS_LEVEL`, `DEFAULT_ADMIT_REQUIRED`,
+`MEDIA_BOUNDARY` and the call settings are CTO-facing config axes, surfaced in
+`docs/capabilities.json`.
 
 ## Presence metering
 

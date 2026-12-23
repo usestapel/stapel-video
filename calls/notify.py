@@ -139,6 +139,8 @@ def _callee_is_live(call) -> bool:
 def _request(notification_type: str, call) -> bool:
     from stapel_core.notifications import request_notification
 
+    if call.callee_id is None:
+        return False  # their account is gone
     # A ring may be asked for more than once (see services._ring).
     options = {"dedup_key": str(call.id)} if notification_type == TYPE_INCOMING else {}
 
@@ -165,7 +167,7 @@ def _variables(notification_type: str, call) -> dict:
 
     variables = {
         "call_id": str(call.id),
-        "caller_id": str(call.caller_id),
+        "caller_id": str(call.caller_id or ""),
         "caller_name": _caller_name(call),
         "thread_key": call.thread_key,
         "media": call.media,
@@ -198,7 +200,7 @@ def incoming_url(call) -> str:
             return str(target(call) or "")
         return str(target).format(
             call_id=quote(str(call.id), safe=""),
-            caller_id=quote(str(call.caller_id), safe=""),
+            caller_id=quote(str(call.caller_id or ""), safe=""),
             thread_key=quote(call.thread_key, safe=""),
             media=quote(call.media, safe=""),
         )
@@ -218,6 +220,8 @@ def _caller_name(call) -> str:
     """
     from ..services import _display_name
 
+    if call.caller_id is None:
+        return ""
     try:
         return _display_name(call.caller)
     except Exception:  # pragma: no cover - a name is never worth a failed push

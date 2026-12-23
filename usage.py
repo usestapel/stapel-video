@@ -45,6 +45,8 @@ from __future__ import annotations
 
 import logging
 
+from .strict import allows
+
 logger = logging.getLogger(__name__)
 
 
@@ -98,7 +100,9 @@ def may_read_scope(request, scope_key: str) -> bool:
         # No registry exists to hold a capability, so the host's own callable
         # is the only authority. Resolved through conf (import_strings), so a
         # broken dotted path is stapel_video.E011 at boot, not a 500 here.
-        return bool(video_settings.USAGE_AUTHORIZER(request, scope_key))
+        return allows(
+            "USAGE_AUTHORIZER", video_settings.USAGE_AUTHORIZER, request, scope_key
+        )
 
     from stapel_core.django.workspaces import require_capability
 

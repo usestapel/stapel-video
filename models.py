@@ -95,6 +95,8 @@ class Room(models.Model):
         indexes = [
             models.Index(fields=["scope_key", "created_at"], name="video_room_scope_created"),
             models.Index(fields=["created_by"], name="video_room_creator"),
+            # The admission check: which room does this media token name?
+            models.Index(fields=["provider_room_ref"], name="video_room_provider_ref"),
         ]
 
     def __str__(self):
@@ -126,6 +128,8 @@ class RoomParticipant(models.Model):
         max_length=8, choices=ParticipantRole.choices, default=ParticipantRole.GUEST
     )
     joined_at = models.DateTimeField(auto_now_add=True)
+    #: When they left. Kept while they wait to be let in again, so on a ``waiting``
+    #: row it says that they had been admitted before.
     left_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
@@ -267,6 +271,28 @@ class ParticipantSpan(models.Model):
     @property
     def is_open(self) -> bool:
         return self.left_at is None
+
+
+class WebhookHealth(models.Model):
+    """When the media server's webhooks last arrived. One row, read and written
+    by :mod:`stapel_video.webhook_health` only; nothing in it is about a person."""
+
+    #: The primary key of the one row.
+    ROW = 1
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=ROW, editable=False)
+    last_accepted_at = models.DateTimeField(null=True, blank=True)
+    last_rejected_at = models.DateTimeField(null=True, blank=True)
+    rejected_count = models.PositiveBigIntegerField(default=0)
+    #: The last time a media token was handed out.
+    last_grant_at = models.DateTimeField(null=True, blank=True)
+    #: The first token handed out since the last accepted webhook; NULL when a
+    #: webhook followed. What "no webhook although people are connecting" is
+    #: read from.
+    waiting_since = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"last accepted {self.last_accepted_at}, {self.rejected_count} rejected"
 
 
 # ── 1:1 calls (0.11.0) ─────────────────────────────────────────────────────

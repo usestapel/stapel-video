@@ -17,6 +17,7 @@ contract is a capability the product has to reach the vendor SDK for directly
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 
 class VideoProviderError(Exception):
@@ -32,6 +33,115 @@ class VideoProviderError(Exception):
 #: implementation gets subtly wrong, and the symptom is a whole tenant's
 #: usage silently reading as unscoped.
 METADATA_SCOPE_KEY = "stapel_scope_key"
+
+#: The key the token's user id is stated under, in the same blob. The identity
+#: carries the id too, but only joined to the session with a separator an id may
+#: itself contain.
+METADATA_USER_ID = "stapel_user_id"
+
+
+class InvalidMediaToken(VideoProviderError):
+    """The token is not one this deployment signed for a join, or has expired."""
+
+
+@dataclass(frozen=True)
+class MediaGrant:
+    """What a verified media token says: who may join which room.
+
+    Attributes:
+        room: The room name the token is for.
+        identity: The connection identity, as the media server knows it. Opaque.
+        user_id: The person, or None for a token that does not state one: minted
+            before 0.16.0, or its metadata was overwritten since. Compare with
+            :meth:`belongs_to`, which serves both.
+        kind: ``standard`` for a connection made with a join token; ``egress``,
+            ``ingress``, ``agent``, ``sip`` (a person on a phone) or another name
+            for one the media server let in itself.
+    """
+
+    room: str
+    identity: str
+    user_id: str | None = None
+    kind: str = "standard"
+
+    def belongs_to(self, user_id) -> bool:
+        """Is this grant *user_id*'s?
+
+        Without a stated user the identity is compared with the given id, never
+        cut up to guess one. Two ids of which one is the other plus an
+        underscore can then both match.
+        """
+        if self.user_id is not None:
+            return self.user_id == str(user_id)
+        return identity_belongs_to(self.identity, user_id)
+
+    @property
+    def connection_id(self) -> str | None:
+        """The session part of the identity; None when no user is stated."""
+        if self.user_id is None:
+            return None
+        return _connection_of(self.identity, self.user_id)
+
+
+#: The ``kind`` of a connection made with a join token. Only these are judged by the
+#: media boundary: the media server or the host's backend let the others in.
+STANDARD = "standard"
+
+#: The kinds nobody is behind. Everything else is somebody: a ``sip`` participant
+#: is a person on a phone.
+NOT_PEOPLE = ("egress", "ingress", "agent")
+
+
+def is_person(participant: dict | None) -> bool:
+    """Is there somebody behind this participant of a webhook or a roster?
+
+    Decides who is metered and whose leaving can end a call. A provider that does
+    not report a kind reports people.
+    """
+    return (participant or {}).get("kind") not in NOT_PEOPLE
+
+
+def may_name_a_longer_id(identity: str, known: int) -> bool:
+    """Could this ``{user_id}_{session}`` belong to a user id of more than
+    *known* characters? Never where an id cannot contain the separator (numbers,
+    UUIDs)."""
+    from django.contrib.auth import get_user_model
+    from django.core.exceptions import ValidationError
+
+    key = get_user_model()._meta.pk
+    head = identity.rpartition("_")[0]
+    while len(head) > known:
+        try:
+            if str(key.to_python(head)) == head:
+                return True
+        except ValidationError:
+            pass
+        except Exception:
+            return True  # a key of the host's that cannot be asked
+        head = head.rpartition("_")[0]
+    return False
+
+
+def identity_belongs_to(identity: str, user_id) -> bool:
+    """Was this identity minted for *user_id*? The separator is part of the
+    comparison, so user 1 never matches user 12."""
+    user_id = str(user_id)
+    return identity == user_id or identity.startswith(f"{user_id}_")
+
+
+def _connection_of(identity: str, user_id: str) -> str:
+    return identity if identity == user_id else identity[len(user_id) + 1:]
+
+
+def stated_user(identity: str, value) -> str | None:
+    """The user id a connection's metadata states, if the identity bears it out.
+
+    A participant may be allowed to rewrite its metadata but never its identity,
+    so a stated id the identity does not begin with is ignored.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    return value if identity_belongs_to(identity, value) else None
 
 
 class VideoProvider(ABC):
@@ -88,7 +198,7 @@ class VideoProvider(ABC):
         nothing.
 
         ``client_session_id``, when the caller supplies one, makes the
-        connection identity DETERMINISTIC for that browser instead of random.
+        connection identity DETERMINISTIC for that tab or device instead of random.
         The identity is the only handle a provider has on a connection, so a
         fresh random one per connect means a page reload arrives as a
         *stranger*: the pre-reload connection is still seated, and the vendor
@@ -160,6 +270,11 @@ class VideoProvider(ABC):
         ordinary answer, not a failure. Raise :class:`VideoProviderError` on
         transport failure.
 
+        It stores nothing, so somebody disconnected this way may connect again.
+        For a room of this module call ``services.remove_participant``. A user id
+        never matches a neighbour's that begins the same: compare
+        :attr:`MediaGrant.user_id`, not a prefix of the identity.
+
         Hosts reach this through their own kick/eviction paths (a host
         removing a guest, a membership revoked upstream). It lives on the
         contract rather than in a host helper because a host helper is a fork
@@ -181,12 +296,11 @@ class VideoProvider(ABC):
     ) -> str:
         """Provision a room that physically cannot hold more than two people.
 
-        The difference from :meth:`create_room` is the cap, and the cap is the
-        whole point. A 1:1 call's first lock is the grant — one room, minted
-        for two named people — but a grant is a signed string, and a signed
-        string can be copied out of a browser. A media server that refuses the
-        third connection cannot be talked out of it, which is why this costs a
-        round trip where ``create_room`` costs none.
+        The difference from :meth:`create_room` is the cap, which costs a round
+        trip where ``create_room`` costs none: a grant can be copied, and the media
+        server refuses the third connection. It holds for the room made here. After
+        :meth:`delete_room`, a media server that creates rooms on join makes an
+        uncapped one.
 
         ``empty_timeout_seconds`` is how long the provider keeps the room
         alive with nobody in it. It is short on purpose: a call room outlives
@@ -199,6 +313,22 @@ class VideoProvider(ABC):
         backend stays valid, and the caller says once, at warning, that the
         cap is not in force on this deployment rather than discovering it from
         a screenshot with three faces in it.
+        """
+        raise NotImplementedError
+
+    def delete_room(self, provider_room_ref: str) -> None:
+        """Delete a media room, disconnecting whoever is in it.
+
+        Called when a call has ended, inside the request that ended it, so an
+        implementation gives up after a few seconds. A room that does not exist is
+        a success. Raise :class:`VideoProviderError` on any other failure: the call
+        sweep tries again.
+
+        It revokes no token. A provider whose rooms are created by the first join
+        gets the room back when somebody uses one.
+
+        Default ``NotImplementedError``: the room then lives until its people
+        leave, and the end of each call says so in the log.
         """
         raise NotImplementedError
 
@@ -336,7 +466,9 @@ class VideoProvider(ABC):
              "participant": {"identity": str, "user_id": str,
                              "connection_id": str, "name": str,
                              "joined_at": datetime | None,
-                             "scope_key": str | None} | None,
+                             "scope_key": str | None,
+                             "kind": str | None,
+                             "stated_user_id": str | None} | None,
              "egress_id": str | None,
              "status": str | None,
              "storage_key": str | None}
@@ -365,8 +497,31 @@ class VideoProvider(ABC):
         decomposition: only the provider knows where it stashed the value, so
         only the provider can hand it back.
 
+        ``participant["kind"]`` tells a connection made with a join token
+        (``standard``) and a person on a phone (``sip``) from the media server's own
+        participants (``egress``, ``ingress``, ``agent``),
+        and ``participant["stated_user_id"]`` is the user id read from the
+        metadata (:func:`stated_user`). ``None``, or an absent key, means "not
+        known": the ``webhook`` media boundary never removes a participant whose
+        kind is not known.
+
         Raise :class:`VideoProviderError` if the signature is invalid or the
         body is malformed — the ingress endpoint turns that into a 400.
+        """
+        raise NotImplementedError
+
+    def read_token(self, token: str) -> MediaGrant:
+        """Verify a media token this provider minted and say what it grants.
+
+        The opposite of :meth:`mint_join_token`, for the media admission check
+        (:mod:`stapel_video.admission`). Signature, issuer and validity period
+        are checked first; nothing in an unverified token is returned.
+
+        Raise :class:`InvalidMediaToken` for a token that must be refused, and
+        anything else when no verdict on it is possible (no key configured).
+
+        Default ``NotImplementedError``: a provider that cannot read its tokens
+        stays valid, and the admission endpoint answers 503.
         """
         raise NotImplementedError
 
