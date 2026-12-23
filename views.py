@@ -47,7 +47,7 @@ from .errors import (
     ERR_404_SCOPE_NOT_FOUND,
 )
 from .ice import ice_servers_for
-from .models import AccessLevel, ParticipantRole
+from .models import AccessLevel, ParticipantRole, ParticipantStatus
 from .providers import VideoProviderError
 from .scope import resolve_scope_key
 from .serializers import (
@@ -118,13 +118,15 @@ def _is_participant(room, user) -> bool:
 
     A join code circulates: it is an invitation to ASK, never proof of
     belonging. Anything that names other people or names the tenant is gated
-    on this, not on holding the code.
+    on this, not on holding the code. A row that refuses them is no belonging.
     """
     if user is None or not getattr(user, "is_authenticated", False):
         return False
     if room.created_by_id == user.pk:
         return True
-    return room.participants.filter(user_id=user.pk).exists()
+    return room.participants.filter(user_id=user.pk).exclude(
+        status=ParticipantStatus.DENIED
+    ).exists()
 
 
 def room_to_dto(room, *, reveal_scope: bool = True) -> RoomResponse:

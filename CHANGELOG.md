@@ -11,6 +11,15 @@
 - **Declare `MEDIA_BOUNDARY`**, or `stapel_video.W011` warns at boot. MODULE.md
   § 4h says what each value needs. Tokens minted by 0.15.0 are accepted by the
   new check, so it can be switched on while they are in use.
+- **A dropped connection now cuts both parties off at the default
+  `CALL_RECONNECT_GRACE_SECONDS=0`.** Before: the call was marked ended and the media
+  room lived until the media server emptied it; now: the room is deleted at once, so
+  the remaining party is disconnected immediately. A page reload sends the same
+  event. Set 20, with the call sweep scheduled more often than that.
+  `stapel_video.I002` (information) names it at boot.
+- **A host with its own webhook view** calls `webhook_health.record_accepted()` for
+  each webhook it accepted, or the silence alarm fires although they arrive. The same
+  view calls `admission.enforce_on_join` and `calls.media_room.close_if_rejoined`.
 - **Before `MEDIA_BOUNDARY=proxy`:** close the media server's signalling port to the
   outside, and forward both headers. MODULE.md § 4h has the nginx fragment and the
   commands that prove each step. **A host with its own rooms** sets
@@ -51,8 +60,10 @@ All of these apply at default settings.
 - **The media room is deleted when a call ends**, whoever or whatever ended it.
   Before: the room lived until its people left, and a remaining party stayed
   connected; now: the media server disconnects them (`ROOM_DELETED`) after
-  `call.ended` is sent. A deletion that fails does not affect the call; the sweeper
-  repeats it. The first sweep after the upgrade also asks for the rooms of the last
+  `call.ended` is sent. Nobody waits for the deletion: it runs in a thread, at most
+  four at a time in a process. One that fails, or finds no thread free, is left to
+  the call sweep, which asks for at most 50 rooms, stops after 3 failures or 10
+  seconds, and leaves a room that failed alone for 30 seconds to 10 minutes. The first sweep after the upgrade also asks for the rooms of the last
   day's calls.
 - **`POST /calls/{id}/token` holds the caller to one device too.** Before: any
   session of the caller got a token; now: 409 `error.409.video_call_other_session`
@@ -64,7 +75,8 @@ All of these apply at default settings.
   user a connection states.** Before: any identity that began with `{user_id}_`,
   so user `1` took user `1_5` along; now: a connection without a stated user (a
   token minted before this release) matches only as `{user_id}_{session}` with no
-  underscore in the session, and otherwise is left alone and logged.
+  underscore in the session, unless user ids cannot contain one (numbers, UUIDs);
+  otherwise it is left alone and logged.
 - **A join after leaving asks the room's rules again.** Before: a participant with
   status `left` was let straight back in; now: they may wait in the lobby, unless
   another connection of theirs is still in the room. This module never writes
@@ -76,6 +88,16 @@ All of these apply at default settings.
   other party keeps the call, with `""` for the erased party's id. A live call ends
   first, and a call with neither side left is deleted. Presence spans lose
   the connection id as well as the user id.
+- **Deleting a user row** ends their live call and runs the same anonymization.
+- **An empty field is `null` in the personal data export.** Before: the string
+  `"None"`; now: `null`.
+- **Recorders, agents and other participants of the media server are not people.**
+  Before: one that left ended the call, and each had a presence span; now: they end
+  nothing, are not metered, and an open span of theirs is closed by the next presence
+  sweep. A SIP dial-in is one of them.
+- **A refused person no longer reads the room.** Before: any row let them list its
+  participants and open the lobby socket; now: a `denied` row does not. A socket that
+  is already open still gets the verdict.
 - **`user.merged` moves the guest's calls** to the surviving account; they were
   deleted with the guest. A guest who was refused in a room leaves the survivor
   refused there; before, the survivor's own row stood.
@@ -91,9 +113,15 @@ All of these apply at default settings.
 - **Only `services.remove_participant` makes a removal stick.** The provider's
   `remove_participant` disconnects and stores nothing, so the check lets the person
   in again. A removal is per person, not per device.
-- A connection whose token does not state its user (minted by 0.15.0 or by the host
-  itself) and whose session id contains `_` is not disconnected by a removal, only
-  logged. The boundary refuses it when it reconnects.
+- Where user ids are free text, a connection whose token does not state its user
+  (minted by 0.15.0 or by the host itself) and whose session id contains `_` is not
+  disconnected by a removal, only logged. The boundary refuses it when it reconnects.
+  With numeric or UUID user ids it is disconnected.
+- `services.clear_denials` makes the media token the person still holds work again,
+  until it expires.
+- Erasing the host of a room deletes the room and its denials. The proxy check still
+  refuses everybody there; the webhook line leaves the unknown room alone.
+- The number of rejected webhooks is approximate.
 - Where user ids are free text containing `_`, a valid token minted by 0.15.0 whose
   session id contains `_` too may get no verdict (503) until it expires.
 - After `user.merged`, a media token minted for the absorbed account is refused on a
@@ -129,7 +157,7 @@ All of these apply at default settings.
   `0007` adds two nullable columns to `video_call`, `0008` creates the one-row
   table `video_webhookhealth`, `0009` indexes `video_room.provider_room_ref`
   (`CONCURRENTLY` on PostgreSQL, not atomic; see 0006 below), `0010` lets the two
-  parties of a call be NULL. All are reversible, `0010` only while no call has lost a
+  parties of a call be NULL, `0011` adds a nullable column to `video_call`. All are reversible, `0010` only while no call has lost a
   party.
 - `VideoProvider.read_token`, and `kind` and `stated_user_id` on the participants
   of `parse_webhook` and `list_participants`.

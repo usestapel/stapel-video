@@ -82,6 +82,42 @@ class MediaGrant:
         return _connection_of(self.identity, self.user_id)
 
 
+#: The ``kind`` of a person's own connection. Every other kind (egress, ingress,
+#: sip, agent) is a participant the media server or the host's backend put there.
+STANDARD = "standard"
+
+
+def is_person(participant: dict | None, *, unknown: bool = True) -> bool:
+    """Is this participant of a webhook or a roster somebody's own connection?
+
+    ``unknown`` is the answer where the provider does not report a kind: such a
+    provider reports people, but nobody is removed on that assumption.
+    """
+    kind = (participant or {}).get("kind")
+    return unknown if kind is None else kind == STANDARD
+
+
+def may_name_a_longer_id(identity: str, known: int) -> bool:
+    """Could this ``{user_id}_{session}`` belong to a user id of more than
+    *known* characters? Never where an id cannot contain the separator (numbers,
+    UUIDs)."""
+    from django.contrib.auth import get_user_model
+    from django.core.exceptions import ValidationError
+
+    key = get_user_model()._meta.pk
+    head = identity.rpartition("_")[0]
+    while len(head) > known:
+        try:
+            if str(key.to_python(head)) == head:
+                return True
+        except ValidationError:
+            pass
+        except Exception:
+            return True  # a key of the host's that cannot be asked
+        head = head.rpartition("_")[0]
+    return False
+
+
 def identity_belongs_to(identity: str, user_id) -> bool:
     """Was this identity minted for *user_id*? The separator is part of the
     comparison, so user 1 never matches user 12."""

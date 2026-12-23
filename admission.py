@@ -26,17 +26,13 @@ import time
 from urllib.parse import parse_qsl
 
 from .providers import InvalidMediaToken, MediaGrant, get_video_provider
+from .providers.base import STANDARD, is_person, may_name_a_longer_id
 from .strict import discard
 
 logger = logging.getLogger(__name__)
 
 #: The values of ``STAPEL_VIDEO["MEDIA_BOUNDARY"]``.
 MEDIA_BOUNDARIES = ("", "proxy", "webhook", "accepted_none")
-
-#: The ``kind`` of a person's own connection. Every other kind (egress, ingress,
-#: sip, agent) is a participant the media server or the host's backend put
-#: there: it has no row, and nothing here judges it.
-STANDARD = "standard"
 
 #: Seconds during which this process does not repeat one of its log lines.
 #: Anybody can call the endpoint, so nothing it logs may follow their pace.
@@ -129,28 +125,11 @@ def _all_entitled(grant: MediaGrant, entitled: dict) -> bool | None:
              if grant.belongs_to(user_id)}
     if not known or not all(known.values()):
         return False
-    if grant.user_id is None and _may_name_somebody_else(grant.identity, known):
+    if grant.user_id is None and may_name_a_longer_id(
+        grant.identity, max(map(len, known))
+    ):
         return None
     return True
-
-
-def _may_name_somebody_else(identity: str, known: dict) -> bool:
-    """Could this ``{user_id}_{session}`` belong to an id longer than the known
-    ones? Never where a user id cannot contain the separator (numbers, UUIDs)."""
-    from django.contrib.auth import get_user_model
-    from django.core.exceptions import ValidationError
-
-    longest = max(map(len, known))
-    key = get_user_model()._meta.pk
-    head = identity.rpartition("_")[0]
-    while len(head) > longest:
-        try:
-            if str(key.to_python(head)) == head:
-                return True
-        except ValidationError:
-            pass
-        head = head.rpartition("_")[0]
-    return False
 
 
 # ── Asking ─────────────────────────────────────────────────────────────────
@@ -164,6 +143,7 @@ def verdict_for(grant: MediaGrant) -> bool | None:
     """
     from .conf import video_settings
 
+    # The media server's own participants have no row, and nothing here judges them.
     if grant.kind not in (STANDARD, None):
         return True
     try:
@@ -316,7 +296,7 @@ def enforce_on_join(parsed: dict) -> None:
         return
     room = str((parsed.get("room") or {}).get("name") or "")
     participant = parsed.get("participant") or {}
-    if not room or participant.get("kind") != STANDARD:
+    if not room or not is_person(participant, unknown=False):
         return
     grant = MediaGrant(
         room=room,

@@ -93,9 +93,8 @@ def _push_wanted(call) -> bool:
 
 
 def notify_missed(call) -> bool:
-    """Push "you missed a call from X" to the callee's devices, if there is
-    still a callee."""
-    return call.callee_id is not None and _request(TYPE_MISSED, call)
+    """Push "you missed a call from X" to the callee's devices."""
+    return _request(TYPE_MISSED, call)
 
 
 def _callee_is_live(call) -> bool:
@@ -140,6 +139,8 @@ def _callee_is_live(call) -> bool:
 def _request(notification_type: str, call) -> bool:
     from stapel_core.notifications import request_notification
 
+    if call.callee_id is None:
+        return False  # their account is gone
     # A ring may be asked for more than once (see services._ring).
     options = {"dedup_key": str(call.id)} if notification_type == TYPE_INCOMING else {}
 
@@ -199,7 +200,7 @@ def incoming_url(call) -> str:
             return str(target(call) or "")
         return str(target).format(
             call_id=quote(str(call.id), safe=""),
-            caller_id=quote(str(call.caller_id), safe=""),
+            caller_id=quote(str(call.caller_id or ""), safe=""),
             thread_key=quote(call.thread_key, safe=""),
             media=quote(call.media, safe=""),
         )

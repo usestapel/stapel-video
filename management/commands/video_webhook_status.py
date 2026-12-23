@@ -28,15 +28,22 @@ class Command(BaseCommand):
         started, deadline = timezone.now(), monotonic() + options["wait"]
         self._print(webhook_health._row())
         if options["wait"]:
+            rejected = False
             while monotonic() < deadline:
                 sleep(1)
                 row = webhook_health._row()
                 if row.last_accepted_at and row.last_accepted_at >= started:
                     self.stdout.write(self.style.SUCCESS("A webhook was accepted."))
                     return
-                if row.last_rejected_at and row.last_rejected_at >= started:
-                    raise CommandError("A webhook arrived and was rejected: check the API key and secret.")
-            raise CommandError(f"No webhook was accepted within {options['wait']:g} s.")
+                # Not the end of it: anybody can post to the address.
+                rejected = bool(row.last_rejected_at and row.last_rejected_at >= started)
+            raise CommandError(
+                f"No webhook was accepted within {options['wait']:g} s. " + (
+                    "Something was rejected meanwhile: if the media server sent it, "
+                    "the API key or secret differs." if rejected else
+                    "None was seen to be rejected either: check the address."
+                )
+            )
         problem = webhook_health.silence()
         if problem is not None:
             raise CommandError(f"{problem.level}: {problem.message}")
@@ -45,5 +52,5 @@ class Command(BaseCommand):
         when = lambda moment: moment.isoformat(timespec="seconds") if moment else "never"  # noqa: E731
         self.stdout.write(f"last accepted: {when(row.last_accepted_at)}")
         self.stdout.write(f"last rejected: {when(row.last_rejected_at)}")
-        self.stdout.write(f"rejected: {row.rejected_count}")
+        self.stdout.write(f"rejected: {row.rejected_count} (approximate)")
         self.stdout.write(f"tokens waiting for a webhook since: {when(row.waiting_since)}")

@@ -6,13 +6,15 @@ import pytest
 from django.urls import reverse
 from django.utils import timezone
 
-from stapel_video.calls import services
+from stapel_video.calls import media_room, services
 from stapel_video.calls.models import Call, CallEndReason, CallState
 from stapel_video.calls.sweeper import sweep_calls
 from stapel_video.providers import VideoProviderError
 from stapel_video.tests.fakeprovider import FakeProvider
 
 pytestmark = pytest.mark.django_db
+
+REAL_START = getattr(media_room, "_start", None)
 
 
 @pytest.fixture(autouse=True)
@@ -57,16 +59,15 @@ def _age(call, **ago):
     call.refresh_from_db()
 
 
-@pytest.fixture
-def no_retry(monkeypatch):
-    """Without the sweep's own second look, so that the end itself is seen to do it."""
-    monkeypatch.setattr("stapel_video.calls.sweeper.sweep_media_rooms", lambda now: 0)
-
-
 def _assert_deleted(call):
     assert FakeProvider.deletions == [call.room_name]
     call.refresh_from_db()
     assert call.media_closed_at is not None
+
+
+@pytest.fixture
+def real_start(monkeypatch):
+    monkeypatch.setattr("stapel_video.calls.media_room._start", REAL_START)
 
 
 # ── Every way a call ends ──────────────────────────────────────────────────
@@ -85,14 +86,14 @@ def test_a_decline_deletes_the_room(api_client, ringing, other_user, committed):
     _assert_deleted(ringing)
 
 
-def test_a_ring_that_ran_out_deletes_the_room(ringing, committed, no_retry):
+def test_a_ring_that_ran_out_deletes_the_room(ringing, committed):
     _age(ringing, minutes=5)
     with committed():
         assert sweep_calls()["expired"] == 1
     _assert_deleted(ringing)
 
 
-def test_the_duration_cap_deletes_the_room(answered, committed, no_retry):
+def test_the_duration_cap_deletes_the_room(answered, committed):
     _age(answered, hours=3)
     with committed():
         assert sweep_calls()["capped"] == 1
@@ -105,7 +106,7 @@ def test_a_departure_deletes_the_room(answered, committed):
     _assert_deleted(answered)
 
 
-def test_a_reconciled_call_deletes_the_room(answered, committed, no_retry):
+def test_a_reconciled_call_deletes_the_room(answered, committed):
     _age(answered, minutes=5)
     with committed():
         assert sweep_calls()["reconciled"] == 1
@@ -183,10 +184,15 @@ def test_a_failed_deletion_does_not_undo_the_hangup_and_is_retried(
     assert answered.state == CallState.ENDED and answered.media_closed_at is None
 
     FakeProvider.deletions.clear()
+    _backoff_over()
     assert sweep_calls()["rooms_deleted"] == 1
     _assert_deleted(answered)
     assert sweep_calls()["rooms_deleted"] == 0
     assert FakeProvider.deletions == [answered.room_name]
+
+
+def _backoff_over():
+    Call.objects.update(media_retry_at=timezone.now())
 
 
 def _finished(user, other_user, count, **fields):
@@ -208,6 +214,123 @@ def test_an_unreachable_media_server_does_not_hold_the_sweep_up(
     monkeypatch.setattr(FakeProvider, "delete_room", _fails)
     sweep_calls()
     assert len(FakeProvider.deletions) == 3
+
+
+def test_rings_that_run_out_do_not_each_wait_for_a_dead_media_server(
+    django_user_model, monkeypatch, committed
+):
+    people = [
+        django_user_model.objects.create_user(username=f"p{n}", password="x")
+        for n in range(24)
+    ]
+    for n in range(12):
+        Call.objects.create(caller=people[2 * n], callee=people[2 * n + 1], room_name=f"call-{n}")
+    Call.objects.update(started_at=timezone.now() - timedelta(minutes=5))
+    monkeypatch.setattr(FakeProvider, "delete_room", _fails)
+    with committed():
+        assert sweep_calls()["expired"] == 12
+    assert len(FakeProvider.deletions) == 3
+
+
+def test_one_sweep_deletes_so_many_rooms(user, other_user, monkeypatch):
+    monkeypatch.setattr("stapel_video.calls.media_room.SWEEP_ATTEMPTS", 4)
+    _finished(user, other_user, 6)
+    assert [sweep_calls()["rooms_deleted"] for _ in range(3)] == [4, 2, 0]
+
+
+def test_one_sweep_takes_so_long_for_rooms(user, other_user, monkeypatch):
+    """A media server that answers, slowly."""
+    from itertools import count
+
+    clock = count(step=4)
+    monkeypatch.setattr(
+        "stapel_video.calls.media_room.monotonic", lambda: next(clock)
+    )
+    _finished(user, other_user, 10)
+    assert sweep_calls()["rooms_deleted"] == 2
+
+
+def test_a_room_that_could_not_be_deleted_waits_longer_each_time(
+    user, other_user, monkeypatch
+):
+    from stapel_video.calls.media_room import close_media_room, sweep_media_rooms
+
+    call = _finished(user, other_user, 1).get()
+    monkeypatch.setattr(FakeProvider, "delete_room", _fails)
+    for ended, wait in ((5, 30), (120, 120), (7200, 600)):
+        Call.objects.update(ended_at=timezone.now() - timedelta(seconds=ended))
+        call.refresh_from_db()
+        assert not close_media_room(call)
+        call.refresh_from_db()
+        waits = (call.media_retry_at - timezone.now()).total_seconds()
+        assert waits == pytest.approx(wait, abs=3)
+    FakeProvider.deletions.clear()
+    assert sweep_media_rooms(timezone.now()) == 0
+    assert FakeProvider.deletions == []
+
+
+def test_a_hangup_does_not_wait_for_the_media_server(
+    api_client, answered, user, committed, monkeypatch, real_start
+):
+    from threading import Event
+
+    from stapel_video.calls import media_room
+
+    began, released, finished = Event(), Event(), Event()
+
+    def _slow(call):
+        began.set()
+        released.wait(10)
+        finished.set()
+
+    monkeypatch.setattr(media_room, "close_media_room", _slow)
+    with committed():
+        assert _post(api_client, user, "video-call-hangup", answered).status_code == 200
+    assert began.wait(10) and not finished.is_set()
+    released.set()
+    assert finished.wait(10)
+
+
+def test_a_full_house_is_left_to_the_sweep(answered, user, committed, monkeypatch, real_start):
+    from threading import BoundedSemaphore
+
+    from stapel_video.calls import media_room
+
+    none_free = BoundedSemaphore(1)
+    none_free.acquire()
+    monkeypatch.setattr(media_room, "_slots", none_free)
+    with committed():
+        services.hangup_call(answered, user)
+    assert FakeProvider.deletions == []
+    assert sweep_calls()["rooms_deleted"] == 1
+
+
+def test_a_room_that_was_reopened_does_not_wait_out_an_earlier_failure(
+    client, answered, user, committed, monkeypatch, real_start
+):
+    from threading import BoundedSemaphore
+
+    services.hangup_call(answered, user)
+    Call.objects.update(media_retry_at=timezone.now() + timedelta(minutes=10))
+    none_free = BoundedSemaphore(1)
+    none_free.acquire()
+    monkeypatch.setattr(media_room, "_slots", none_free)
+    with committed():
+        _joined(client, answered.room_name)
+    assert sweep_calls()["rooms_deleted"] == 1
+
+
+@pytest.mark.postgres
+@pytest.mark.django_db(transaction=True)
+def test_the_room_is_deleted_by_the_thread(answered, user, real_start):
+    from time import monotonic, sleep
+
+    services.hangup_call(answered, user)
+    until = monotonic() + 10
+    while monotonic() < until and answered.media_closed_at is None:
+        sleep(0.05)
+        answered.refresh_from_db()
+    _assert_deleted(answered)
 
 
 def test_an_old_call_is_left_alone(user, other_user):
@@ -271,6 +394,7 @@ def test_a_reopened_room_that_was_not_deleted_is_retried(
         with committed():
             assert _joined(client, answered.room_name).status_code == 200
     FakeProvider.deletions.clear()
+    _backoff_over()
     assert sweep_calls()["rooms_deleted"] == 1
     _assert_deleted(answered)
 

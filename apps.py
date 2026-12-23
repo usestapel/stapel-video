@@ -23,6 +23,18 @@ class VideoConfig(AppConfig):
         if not any(p.section == "video" for p in gdpr_registry.providers):
             gdpr_registry.register(VideoGDPRProvider())
 
+        # A host that deletes a user row directly: their live call ends, and a
+        # call neither party is left in goes, as in an erasure.
+        from django.conf import settings
+        from django.db.models.signals import pre_delete
+
+        from .calls.parties import forget_deleted_user
+
+        pre_delete.connect(
+            forget_deleted_user, sender=settings.AUTH_USER_MODEL,
+            dispatch_uid="stapel_video.forget_deleted_user",
+        )
+
         # Whether the media server's webhooks arrive, on /api/health/.
         from stapel_core.django.monitoring.health import register_dependency_check
 

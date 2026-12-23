@@ -27,6 +27,7 @@ from .base import (
     VideoProvider,
     VideoProviderError,
     identity_belongs_to,
+    may_name_a_longer_id,
     split_identity,
     stated_user,
 )
@@ -761,8 +762,8 @@ def _mine(participants, user_id) -> list:
     older than that, or was not minted here) is ``{user_id}_{session}``, compared
     whole up to the last separator, or the bare id. Never by prefix: user ``1``
     must not take user ``1_5`` along. Where the session id itself contains the
-    separator that is not enough to tell; the connection is left alone and named
-    in the log.
+    separator, that is enough only if no user id can (numbers, UUIDs); otherwise the
+    connection is left alone and named in the log.
     """
     user_id, mine = str(user_id), []
     for row in participants:
@@ -774,7 +775,11 @@ def _mine(participants, user_id) -> list:
         )
         if user_id in (stated or identity, stated or identity.rpartition("_")[0]):
             mine.append(row)
-        elif stated is None:
+        elif stated is not None:
+            continue
+        elif not may_name_a_longer_id(identity, len(user_id)):
+            mine.append(row)
+        else:
             logger.warning(
                 "video: connection %s may be user %s's and does not say; left alone",
                 identity, user_id,

@@ -93,12 +93,36 @@ def test_a_disconnect_that_failed_is_reported_and_can_be_repeated(
     assert FakeProvider.removals == [(ROOM, str(other_user.pk))]
 
 
-def test_somebody_without_a_row_is_still_disconnected(
-    room, other_user, django_capture_on_commit_callbacks
+def test_somebody_without_a_row_is_refused_from_then_on(
+    api_client, room, other_user, django_capture_on_commit_callbacks
 ):
+    """They may have joined with a token the host minted itself."""
+    Room.objects.update(access_level="public")
     with django_capture_on_commit_callbacks(execute=True):
-        assert services.remove_participant(room, other_user.pk) is None
+        assert services.remove_participant(room, other_user.pk).status == "denied"
     assert FakeProvider.removals == [(ROOM, str(other_user.pk))]
+    assert _join(api_client, other_user).status_code == 403
+
+
+def test_an_id_that_is_nobodys_is_only_disconnected(
+    room, django_capture_on_commit_callbacks
+):
+    nobody = "00000000-0000-4000-8000-000000000000"
+    with django_capture_on_commit_callbacks(execute=True):
+        assert services.remove_participant(room, nobody) is None
+    assert FakeProvider.removals == [(ROOM, nobody)]
+    assert not RoomParticipant.objects.exists()
+
+
+def test_a_removal_opens_no_view_into_the_room(api_client, room, other_user):
+    """The row that refuses somebody is not a membership."""
+    services.remove_participant(room, other_user.pk)
+    api_client.force_authenticate(user=other_user)
+    assert api_client.get(f"/video/api/v1/rooms/{ROOM}/participants").status_code == 403
+
+    from stapel_video.consumers import _is_member
+
+    assert not _is_member(other_user.pk, ROOM)
 
 
 def test_a_waiting_guest_is_told(room, seated, other_user, monkeypatch):

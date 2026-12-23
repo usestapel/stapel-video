@@ -59,12 +59,39 @@ def test_an_accepted_webhook_is_recorded(client):
     assert (row.last_rejected_at, row.rejected_count) == (None, 0)
 
 
-def test_rejected_webhooks_are_counted_apart(client):
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(webhook_health, "monotonic", lambda: now[0])
+    return now
+
+
+def test_rejected_webhooks_are_counted_apart(client, clock):
+    """Anybody can send one, so they write at most once in ten seconds."""
     for _ in range(3):
         assert _webhook(client, auth="invalid").status_code == 400
     row = WebhookHealth.objects.get()
-    assert row.rejected_count == 3 and row.last_rejected_at
+    assert row.rejected_count == 1 and row.last_rejected_at
     assert row.last_accepted_at is None
+    clock[0] += 10
+    _webhook(client, auth="invalid")
+    assert WebhookHealth.objects.get().rejected_count == 4
+
+
+def test_a_flood_of_rejected_webhooks_costs_no_queries(clock, django_assert_num_queries):
+    webhook_health.record_rejected()
+    with django_assert_num_queries(0):
+        for _ in range(50):
+            webhook_health.record_rejected()
+
+
+def test_a_count_that_could_not_be_written_is_kept(clock, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(webhook_health, "_write", lambda **values: 1 / 0)
+        webhook_health.record_rejected()
+    clock[0] += 10
+    webhook_health.record_rejected()
+    assert WebhookHealth.objects.get().rejected_count == 2
 
 
 def test_the_providers_own_failure_in_a_handler_is_not_a_rejected_webhook(
@@ -185,7 +212,18 @@ def test_rejected_webhooks_name_the_likely_cause(client, user):
     _grant(user)
     _shift(minutes=11)
     _webhook(client, auth="invalid")
-    assert "LIVEKIT_API_SECRET" in webhook_health.silence().message
+    message = webhook_health.silence().message
+    assert "LIVEKIT_API_SECRET" in message
+    # Anybody can post to the address: a wrong key is one explanation of two.
+    assert "not from the media server" in message
+
+
+def test_no_webhook_at_all_points_at_the_address(user):
+    _grant(user)
+    _shift(minutes=11)
+    message = webhook_health.silence().message
+    assert "none was rejected either" in message and "address" in message
+    assert "LIVEKIT_API_SECRET" not in message
 
 
 # ── Where it is seen ───────────────────────────────────────────────────────
@@ -255,3 +293,22 @@ def test_the_command_waits_for_a_webhook(client, monkeypatch):
     _shift(minutes=1)
     with pytest.raises(CommandError, match="No webhook was accepted"):
         _status(wait=0.05)
+
+
+def test_the_command_is_not_put_off_by_a_strangers_post(client, monkeypatch):
+    from stapel_video.management.commands import video_webhook_status as command
+
+    sent = iter(["invalid", "signed"])
+    monkeypatch.setattr(
+        command, "sleep", lambda seconds: _webhook(client, auth=next(sent))
+    )
+    assert "accepted" in _status(wait=5)
+
+
+def test_the_command_says_that_one_was_rejected(client, monkeypatch):
+    from stapel_video.management.commands import video_webhook_status as command
+
+    monkeypatch.setattr(command, "sleep", lambda seconds: _webhook(client, auth="invalid"))
+    with pytest.raises(CommandError, match="rejected"):
+        _status(wait=0.05)
+    assert "approximate" in _status()

@@ -236,6 +236,8 @@ class Call(models.Model):
     #: When the media room of a finished call was deleted. NULL on a finished
     #: call means it was not yet, and the call sweep tries again.
     media_closed_at = models.DateTimeField(null=True, blank=True)
+    #: Not before this moment, after a deletion that failed.
+    media_retry_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         app_label = "video"
@@ -303,8 +305,8 @@ class Call(models.Model):
 
     def other_party_id(self, user_id):
         """The id of whichever party ``user_id`` is not, or None for a
-        stranger and where the other account is gone. Used to address the peer's own frames without every caller
-        re-writing the same ternary."""
+        stranger and where the other account is gone. Used to address the
+        peer's own frames without every caller re-writing the same ternary."""
         user_id = str(user_id)
         if str(self.caller_id) == user_id:
             return self.callee_id

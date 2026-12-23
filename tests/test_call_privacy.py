@@ -152,9 +152,9 @@ def test_the_api_still_serves_the_call_to_the_other_party(api_client, user, othe
 def test_a_live_call_with_a_party_gone_can_still_end(
     api_client, user, other_user, frames, notifications_off
 ):
-    """The account row went while the call ran."""
+    """Whatever took the reference away."""
     call = _call(user, other_user, CallState.RINGING, answered_at=None)
-    user.delete()
+    Call.objects.update(caller=None)
     api_client.force_authenticate(user=other_user)
     assert api_client.get(reverse("video-call-active")).data["call"]["caller_id"] == ""
     Call.objects.update(started_at=T0)
@@ -181,7 +181,7 @@ def test_nobody_rings_or_misses_a_deleted_account(user, other_user, frames, noti
     from stapel_video.calls.services import expire_call
 
     call = _call(user, other_user, CallState.RINGING, answered_at=None)
-    other_user.delete()
+    Call.objects.update(callee=None)
     call.refresh_from_db()
     assert expire_call(call)
     assert notifications_off == []
@@ -378,3 +378,191 @@ def test_a_host_is_not_shut_out_of_their_own_room(user, third, host_is_guest):
     _merge(user, third)
     row = RoomParticipant.objects.get(room=room)
     assert (row.user_id, row.status, row.role) == (third.pk, "admitted", "host")
+
+
+@pytest.mark.parametrize("host_is_guest", [True, False])
+def test_a_denied_guests_row_does_not_shut_the_host_out(user, third, host_is_guest):
+    """The survivor has no row of their own in the room."""
+    room = Room.objects.create(
+        created_by=user if host_is_guest else third, join_code="abc-defg-hij"
+    )
+    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.DENIED)
+    _merge(user, third)
+    row = RoomParticipant.objects.get(room=room)
+    assert (row.user_id, row.status, row.role) == (third.pk, "admitted", "host")
+
+
+def test_a_moved_denial_stays_one_in_somebody_elses_room(user, other_user, third):
+    room = Room.objects.create(created_by=other_user, join_code="abc-defg-hij")
+    RoomParticipant.objects.create(room=room, user=user, status=ParticipantStatus.DENIED)
+    _merge(user, third)
+    assert RoomParticipant.objects.get(room=room).status == ParticipantStatus.DENIED
+
+
+# ── The user row deleted without an erasure ────────────────────────────────
+
+
+@pytest.mark.parametrize("by_queryset", [True, False])
+def test_deleting_the_account_row_ends_a_live_call(
+    api_client, user, other_user, frames, django_user_model, by_queryset,
+    django_capture_on_commit_callbacks,
+):
+    call = _call(user, other_user, CallState.RINGING, answered_at=None)
+    with django_capture_on_commit_callbacks(execute=True):
+        if by_queryset:
+            django_user_model.objects.filter(pk=user.pk).delete()
+        else:
+            user.delete()
+    call.refresh_from_db()
+    assert (call.state, call.caller_id) == (CallState.ENDED, None)
+    assert FakeProvider.deletions == [call.room_name]
+    assert (str(other_user.pk), "call.ended") in frames
+    api_client.force_authenticate(user=other_user)
+    accept = api_client.post(reverse("video-call-accept", args=[call.pk]), {}, format="json")
+    assert accept.status_code == 409
+
+
+def test_deleting_both_account_rows_deletes_the_call(user, other_user):
+    _call(user, other_user)
+    user.delete()
+    assert Call.objects.exists()
+    other_user.delete()
+    assert not Call.objects.exists()
+
+
+def test_a_deletion_that_is_only_previewed_ends_nothing(user, other_user, frames):
+    """The admin collects what a deletion would take before it asks."""
+    from django.contrib.admin.utils import NestedObjects
+
+    call = _call(user, other_user, CallState.RINGING, answered_at=None)
+    NestedObjects(using="default").collect([user])
+    call.refresh_from_db()
+    assert call.state == CallState.RINGING and frames == []
+
+
+# ── Nobody is called "None" ────────────────────────────────────────────────
+
+
+def test_an_empty_field_is_null_in_the_export(user, other_user):
+    _call(user, other_user, CallState.RINGING, answered_at=None, client_call_id=None,
+          caller_session=None, answered_session=None)
+    handle_participant_joined(_event(user))
+    export = VideoGDPRProvider().export(user.pk)
+    (made,) = export["calls"]
+    for name in ("answered_at", "ended_at", "client_session_id", "client_call_id"):
+        assert made[name] is None
+    assert export["presence_spans"][0]["left_at"] is None
+    assert "None" not in str([v for v in made.values() if v is not None])
+
+
+def test_a_party_who_went_while_it_was_placed_is_not_called_none(
+    settings, user, other_user, monkeypatch
+):
+    from stapel_video.calls import services
+    from stapel_video.calls.notify import incoming_url, push_ring
+
+    settings.STAPEL_VIDEO = {
+        **settings.STAPEL_VIDEO, "CALL_INCOMING_URL": "/call/{call_id}?from={caller_id}",
+    }
+    asked, frames = [], []
+    monkeypatch.setattr(
+        "stapel_core.notifications.request_notification",
+        lambda type, **kwargs: asked.append(kwargs) or True,
+    )
+    monkeypatch.setattr(
+        services, "notify_user", lambda user_id, type, payload: frames.append(payload)
+    )
+    call = _call(user, other_user, CallState.RINGING, answered_at=None)
+    call.caller = None
+    services._ring(call)
+    assert frames[0]["caller_id"] == "" and asked
+    assert "None" not in str(asked + frames)
+    assert incoming_url(call).endswith("?from=")
+    asked.clear()
+    Call.objects.update(callee=None, rung_at=None)
+    call.refresh_from_db()
+    push_ring(call)
+    assert asked == []
+
+
+# ── People, not recorders ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["egress", "agent", "ingress", "sip", "other"])
+def test_a_recorder_that_leaves_ends_no_call(client, user, other_user, kind):
+    """Nor is it counted as somebody who was there."""
+    call = _call(user, other_user, CallState.ACCEPTED, answered_at=T0)
+    for event in ("participant_joined", "participant_left"):
+        assert _hook(client, call.room_name, event, "EG_recorder", kind).status_code == 200
+    call.refresh_from_db()
+    assert call.state == CallState.ACCEPTED
+    assert not ParticipantSpan.objects.exists()
+
+
+def test_the_meter_takes_no_recorder_from_a_hosts_own_handler(user):
+    """A host that ends webhooks itself calls the presence handlers directly."""
+    event = _event(user)
+    event["participant"]["kind"] = "egress"
+    handle_participant_joined(event)
+    handle_participant_left(event)
+    assert not ParticipantSpan.objects.exists()
+
+
+@pytest.mark.parametrize("kind", ["standard", None])
+def test_a_person_who_leaves_does(client, user, other_user, kind):
+    """A provider that reports no kind reports people."""
+    call = _call(user, other_user, CallState.ACCEPTED, answered_at=T0)
+    _hook(client, call.room_name, "participant_left", f"{user.pk}_tab", kind)
+    call.refresh_from_db()
+    assert call.state == CallState.ENDED
+    assert ParticipantSpan.objects.count() == 1
+
+
+def test_a_recorder_does_not_stand_in_for_a_party(user, other_user):
+    from stapel_video.calls.sweeper import sweep_calls
+
+    call = _call(user, other_user, CallState.ACCEPTED, answered_at=T0)
+    Call.objects.update(answered_at=dj_timezone.now() - timedelta(minutes=5))
+    FakeProvider.live = {call.room_name: [
+        {"identity": f"{user.pk}_tab", "kind": "standard"},
+        {"identity": "EG_recorder", "kind": "egress"},
+    ]}
+    assert sweep_calls()["reconciled"] == 1
+
+
+def test_the_presence_sweep_counts_people(user):
+    handle_participant_joined(_event(user))
+    open_span(room_key="room-1", user_id="EG", connection_id="old-recorder", joined_at=T0)
+    FakeProvider.live = {"room-1": [
+        {"identity": f"{user.pk}_tab", "joined_at": int(T0.timestamp()), "kind": "standard"},
+        {"identity": "EG_recorder", "joined_at": int(T0.timestamp()), "kind": "egress"},
+        {"identity": "EG_old-recorder", "joined_at": int(T0.timestamp()), "kind": "egress"},
+    ]}
+    result = sweep_open_spans()
+    assert (result["confirmed"], result["opened"], result["closed"]) == (1, 0, 1)
+
+
+def test_a_recorder_does_not_keep_somebody_in_a_room(user, other_user):
+    from stapel_video.services import _still_connected
+
+    room = Room.objects.create(created_by=user, join_code="abc-defg-hij")
+    row = {"identity": f"{other_user.pk}_x", "kind": "egress"}
+    FakeProvider.live = {room.join_code: [row]}
+    assert not _still_connected(room, other_user)
+    FakeProvider.live = {room.join_code: [{**row, "kind": "standard"}]}
+    assert _still_connected(room, other_user)
+
+
+def _hook(client, room, event, identity, kind):
+    import json
+
+    return client.post(
+        "/video/api/v1/webhook",
+        data=json.dumps({
+            "event": event, "created_at": int(T0.timestamp()) + 60, "room": {"name": room},
+            "participant": {
+                "identity": identity, "joined_at": int(T0.timestamp()), "kind": kind,
+            },
+        }),
+        content_type="application/json", HTTP_AUTHORIZATION="signed",
+    )

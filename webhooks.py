@@ -178,7 +178,10 @@ def handle_participant_joined(parsed: dict) -> None:
     the room.
     """
     from . import presence
+    from .providers.base import is_person
 
+    if not is_person(parsed.get("participant")):
+        return
     presence.handle_participant_joined(parsed)
 
     room_key = str((parsed.get("room") or {}).get("name") or "")
@@ -199,10 +202,14 @@ def handle_participant_left(parsed: dict) -> None:
     talk to, unless ``CALL_RECONNECT_GRACE_SECONDS`` gives the party time to
     come back: the same event arrives for a page reload and a network
     handover. A call that is still ringing is not affected, and neither is an
-    answered one by a departure that happened while it rang.
+    answered one by a departure that happened while it rang. A recorder or an
+    agent that comes or goes is nobody's arrival or departure.
     """
     from . import presence
+    from .providers.base import is_person
 
+    if not is_person(parsed.get("participant")):
+        return
     presence.handle_participant_left(parsed)
 
     room_key = str((parsed.get("room") or {}).get("name") or "")

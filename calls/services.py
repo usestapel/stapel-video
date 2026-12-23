@@ -988,7 +988,7 @@ def _ring(call: Call) -> None:
         SIGNAL_INCOMING,
         {
             "call_id": str(call.id),
-            "caller_id": str(call.caller_id),
+            "caller_id": str(call.caller_id or ""),
             "thread_key": call.thread_key,
             "media": call.media,
             "started_at": call.started_at.isoformat(),

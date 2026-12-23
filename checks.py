@@ -663,6 +663,30 @@ def check_reconnect_window_has_a_sweeper(app_configs, **kwargs):
     ]
 
 
+@checks.register(checks.Tags.compatibility)
+def check_a_dropped_connection_ends_a_call(app_configs, **kwargs):
+    """I002: one reported departure ends a call and deletes its room.
+
+    The default, and right for a host that wants it. Said because a page reload
+    sends the same event, and both parties are then disconnected at once.
+    """
+    from .calls.services import reconnect_grace_seconds
+
+    if _no_call_can_be_placed() or reconnect_grace_seconds():
+        return []
+    return [
+        checks.Info(
+            "CALL_RECONNECT_GRACE_SECONDS is 0: a page reload or a network change "
+            "of one party ends the call and disconnects the other.",
+            hint=(
+                "20 gives them time to come back; it needs the call sweep "
+                "scheduled more often than that (stapel_video.W009)."
+            ),
+            id="stapel_video.I002",
+        )
+    ]
+
+
 #: The first stapel-notifications that honours ``dedup_key`` on a request.
 NOTIFICATIONS_DEDUP_SINCE = (0, 29)
 

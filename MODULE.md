@@ -308,7 +308,9 @@ busy (or, if already answered 201, learns it from the frame). Decided after the
 insert commits and again on `accept`, with the rows locked in primary-key order.
 
 **A departure, and the reconnect window.** By default `participant_left` ends
-an answered call at once. A page reload and a network handover send the same
+an answered call at once, and with the call goes its media room: the other party is
+disconnected too (`stapel_video.I002` says so at boot). Only people count, not
+recorders, agents or other participants of the media server. A page reload and a network handover send the same
 event, so a host can give the party time to return with
 `CALL_RECONNECT_GRACE_SECONDS` (20 is recommended for mobile clients: longer
 than either, shorter than `CALL_CONNECT_GRACE_SECONDS`). The departure then
@@ -352,9 +354,13 @@ This affects availability (both read as busy) and metering, not access.
 
 **The media room goes with the call.** Every end above deletes the media room
 once it is committed and both `call.ended` frames are sent, so whoever is still
-connected is disconnected by the media server. Ending the call never waits for a
-success: a failed deletion is logged, leaves `Call.media_closed_at` NULL, and the
-sweeper repeats it (`calls/media_room.py`). A reported join into a finished call's
+connected is disconnected by the media server. Neither the end nor the request that
+caused it waits for that: the deletion runs in a thread of its own (3 s timeout, at
+most four at once in a process). One that failed or found no thread free leaves
+`Call.media_closed_at` NULL, and the call sweep repeats it
+(`calls/media_room.py`). One sweep asks for at most 50 rooms and stops after 3
+failures or 10 s; a room that failed is left alone for 30 s, growing to 10 min. The
+rooms of calls that the sweep ends itself go the same way. A reported join into a finished call's
 room deletes it again, at every `MEDIA_BOUNDARY`. A provider without `delete_room`
 keeps the old behaviour and says so in the log.
 
@@ -591,6 +597,10 @@ location = /_media_admission {
 }
 ```
 
+- **Expose nothing else of the media server.** The proxy forwards the signalling
+  path that goes through `auth_request`, and no other: the media server's HTTP port
+  also serves its administrative API, which no check here covers. No `location /`
+  may lead to it, and no second signalling path that skips the subrequest.
 - `auth_request` passes a 403 on. It turns every other refusal, a 503 included,
   into a 500, and so it does when the backend is down: nobody new gets in, and
   running calls go on.
@@ -600,6 +610,9 @@ location = /_media_admission {
   `--limit-request-field_size` (8190) and uWSGI `buffer-size` (4096 for all headers,
   usually too small). A header over the limit is refused by the server in front of
   Django, so the client sees a 500 and this package logs nothing.
+
+This fragment was not verified against a real proxy; the commands below are how to
+do that.
 
 **Prove that it is asked.** Through the public address, with a token that is none:
 
@@ -699,7 +712,9 @@ not by their name; the `webhook` line also leaves alone a participant whose kind
 the provider does not report.
 
 **Removing somebody** is `services.remove_participant(room, user_id)`: it stores
-`denied`, then disconnects all their connections once that is committed. The
+`denied`, also for somebody who had no row, then disconnects all their connections
+once that is committed. A connection that does not state its user is disconnected
+too, unless user ids are free text and it could be somebody else's. The
 provider's own `remove_participant` only disconnects, and the check would let them
 back in. A provider failure is raised after the refusal was stored; call again to
 repeat the disconnect. There is no way back in the API. For a mistake, the admin
@@ -716,7 +731,8 @@ asked): with another connection there, the person was never gone and is let in.
 **Are the webhooks arriving?** The `webhook` value, presence and dropped calls all
 depend on them, and nothing fails when they stop. The time of the last accepted
 webhook and the number of rejected ones are recorded
-(`stapel_video.webhook_health`, one database row, so all workers see it). When a
+(`stapel_video.webhook_health`, one database row, so all workers see it).
+(The number is approximate: each process writes it at most once in ten seconds.) When a
 media token was handed out `WEBHOOK_SILENCE_MINUTES` (10) ago and no webhook has
 been accepted since, that is a warning, and an error with `MEDIA_BOUNDARY=webhook`:
 the `video_webhooks` check on `/api/health/` reads `error` (the status stays 200),
@@ -724,11 +740,14 @@ the call sweep logs it, and `manage.py video_webhook_status` exits non-zero. It 
 not a Django system check, because an error there would block `migrate`.
 `manage.py video_webhook_status --wait 60` proves that one arrives: start it, join
 a room, and it succeeds on the first accepted webhook.
+Anybody can post to the address, so a rejected request proves nothing about the key;
+the message says whether any were seen.
 
 A host that receives provider webhooks in its own view calls
 `stapel_video.admission.enforce_on_join(parsed)`,
 `calls.media_room.close_if_rejoined(parsed)` and `webhook_health.record_accepted()`
-there. `RemovalFailed` has to become a 5xx, so that the event comes again; answer it
+there. Without the last one the silence alarm fires although webhooks arrive.
+`RemovalFailed` has to become a 5xx, so that the event comes again; answer it
 rather than raise it under `ATOMIC_REQUESTS`, or the presence span is rolled back
 with it. An out-of-tree provider
 implements `read_token` for the endpoint, and puts `kind` and `stated_user_id` on
@@ -976,7 +995,8 @@ claiming those types would mint a receipt for work nobody could have done.
 (`thread_key`), scope, media, state, end reason, the three timestamps and their own
 session id. The API answers `""` for the erased party's id, and the other party's
 export says `deleted user`. Deleting the user row without an erasure does the same
-through the foreign keys. What other services hold is theirs to erase: the thread
+(a `pre_delete` receiver, `calls.parties.forget_deleted_user`; raw SQL and
+`_raw_delete` pass it by). What other services hold is theirs to erase: the thread
 line in the conversation and a `call.missed` already delivered with a name in it.
 
 **The export** (`VideoGDPRProvider.export`) lists `calls` from the subject's side:
@@ -1009,7 +1029,7 @@ of them onto the survivor in one transaction:
 | Model | Column | Rule |
 |---|---|---|
 | `Room` | `created_by` | plain rewrite; no constraint is scoped to the creator |
-| `RoomParticipant` | `user` | deduplicated against `video_participant_uniq` — where both accounts hold a row in one room the survivor's own admission stays and the guest's is dropped, except that a guest's `denied` makes the survivor's `denied`: signing in does not undo a removal. It does not disconnect them. The host of the room is never denied in it this way |
+| `RoomParticipant` | `user` | deduplicated against `video_participant_uniq` — where both accounts hold a row in one room the survivor's own admission stays and the guest's is dropped, except that a guest's `denied` makes the survivor's `denied`: signing in does not undo a removal. It does not disconnect them. The host of the room is never denied in it this way, also where the guest's row is the one that moves |
 | `Call` | `caller`, `callee` | re-pointed. A call between the two accounts is deleted. If the survivor is in a live call, the guest's live call ends. A `client_call_id` both used stays with the survivor's call |
 | `ParticipantSpan` | `user_id` | re-keyed, see below |
 
@@ -1077,7 +1097,7 @@ about its wire shape is this module's invention any more.
 | Socket | `ws/video/lobby/<join_code>`, read-only for the client |
 | Envelope | v1: `{"v":1,"type":…,"stream":…,"payload":{…}}`. **No `seq`** — this is a Signal, not a journal, and frame kind is structural |
 | Types | `lobby.waiting`, `lobby.admitted`, `lobby.denied` (`stapel_video.realtime.LOBBY_SIGNAL_TYPES`) |
-| Gate | `authorize()` = membership of that room (host, or a participant row) — fail-closed on an unknown room or an unparseable key |
+| Gate | `authorize()` = membership of that room (host, or a participant row that is not `denied`) — fail-closed on an unknown room or an unparseable key |
 | Close codes | The substrate's table: 4401 unauthenticated, 4403 forbidden *or unlisted origin*, 4404 unknown stream, 4410 revoked, 4413 overflow |
 
 Payloads, exactly as the browser reads them:

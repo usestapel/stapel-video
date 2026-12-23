@@ -2,8 +2,10 @@
 
 Ending a call used to leave the room to the media server, and with it whoever
 stayed connected. The deletion follows the committed end of the call and its
-``call.ended`` frames and is never a condition of them: a failure is logged,
-``Call.media_closed_at`` stays NULL and the call sweep asks again.
+``call.ended`` frames, in a thread of its own: neither the end nor the request that
+caused it waits for the media server. A failure is logged,
+``Call.media_closed_at`` stays NULL and the call sweep asks again. Calls that the
+sweep itself ends have their rooms deleted by it.
 
 Deleting disconnects; it revokes no token, and a join re-creates the room. A
 reported join into a finished call's room therefore deletes it once more.
@@ -13,10 +15,14 @@ Refusing the join beforehand is the media boundary's job
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
 from functools import partial
+from threading import BoundedSemaphore, Thread
+from time import monotonic
 
-from django.db import transaction
+from django.db import connections, transaction
 from django.utils import timezone
 
 from ..providers import VideoProvider, get_video_provider
@@ -27,8 +33,17 @@ logger = logging.getLogger(__name__)
 #: Failed deletions after which one sweep gives up: the media server is down, and
 #: rings are waiting to be expired.
 SWEEP_FAILURES = 3
-#: Rooms one sweep deletes at most.
-SWEEP_BATCH = 100
+#: Rooms one sweep asks to be deleted at most, and the seconds after which it does
+#: not begin with another.
+SWEEP_ATTEMPTS = 50
+SWEEP_SECONDS = 10
+#: How long a room whose deletion failed is left alone: as long again as its call
+#: has been over, within these bounds.
+RETRY_AFTER = (timedelta(seconds=30), timedelta(minutes=10))
+
+#: Deletions this process runs at once. One more is left to the sweep.
+_slots = BoundedSemaphore(4)
+_in_sweep: ContextVar = ContextVar("stapel_video_call_sweep", default=False)
 
 
 def _delete_room_of(provider):
@@ -39,8 +54,52 @@ def _delete_room_of(provider):
 
 
 def close_after_commit(call: Call) -> None:
-    """Delete this finished call's room once the transaction is committed."""
-    transaction.on_commit(partial(close_media_room, call), robust=True)
+    """Delete this finished call's room once the transaction is committed, without
+    making anybody wait for it."""
+    if not _in_sweep.get():
+        transaction.on_commit(partial(_close_in_background, call), robust=True)
+
+
+@contextmanager
+def left_to_the_sweep():
+    """Calls that end in here have their rooms deleted by the sweep, whose
+    number of attempts is limited."""
+    token = _in_sweep.set(True)
+    try:
+        yield
+    finally:
+        _in_sweep.reset(token)
+
+
+def _close_in_background(call: Call) -> None:
+    if not _slots.acquire(blocking=False):
+        logger.info("video: the media room %s is left to the call sweep", call.room_name)
+        return
+    slots = _slots
+
+    def _work():
+        try:
+            close_media_room(call)
+        except Exception:
+            logger.exception("video: could not record the deletion of %s", call.room_name)
+        finally:
+            slots.release()
+
+    try:
+        _start(_work)
+    except RuntimeError:  # no thread to be had
+        slots.release()
+        logger.warning("video: the media room %s is left to the call sweep", call.room_name)
+
+
+def _start(work) -> None:
+    def _run():
+        try:
+            work()
+        finally:
+            connections.close_all()  # this thread's own
+
+    Thread(target=_run, name="stapel-video-media-room", daemon=True).start()
 
 
 def close_media_room(call: Call) -> bool:
@@ -62,6 +121,12 @@ def close_media_room(call: Call) -> bool:
         logger.warning(
             "video: could not delete the media room %s; the call sweep retries",
             call.room_name, exc_info=True,
+        )
+        now = timezone.now()
+        shortest, longest = RETRY_AFTER
+        over_for = now - (call.ended_at or now)
+        Call.objects.filter(pk=call.pk).update(
+            media_retry_at=now + min(max(over_for, shortest), longest)
         )
         return False
     Call.objects.filter(pk=call.pk, media_closed_at__isnull=True).update(
@@ -87,7 +152,7 @@ def close_if_rejoined(parsed: dict) -> None:
     if call is None:
         return
     # NULL again, so that the sweep retries if the deletion fails now.
-    Call.objects.filter(pk=call.pk).update(media_closed_at=None)
+    Call.objects.filter(pk=call.pk).update(media_closed_at=None, media_retry_at=None)
     close_after_commit(call)
 
 
@@ -95,7 +160,9 @@ def sweep_media_rooms(now) -> int:
     """Delete the rooms that finished calls left behind. Returns how many.
 
     Looks back as far as a token for the longest call can reach, and at least a
-    day. In random order, so that rooms which keep failing do not hide the rest.
+    day. Bounded, because the next sweep waits for it: ``SWEEP_ATTEMPTS`` rooms,
+    ``SWEEP_FAILURES`` failures, ``SWEEP_SECONDS`` seconds. A room that failed is
+    left alone for ``RETRY_AFTER``.
     """
     from ..conf import video_settings
 
@@ -108,9 +175,12 @@ def sweep_media_rooms(now) -> int:
     left_behind = Call.objects.filter(
         state__in=TERMINAL_STATES, media_closed_at__isnull=True,
         started_at__gte=now - max(reach, timedelta(days=1)),
-    ).order_by("?")[:SWEEP_BATCH]
+    ).exclude(media_retry_at__gt=now).order_by("?")[:SWEEP_ATTEMPTS]
     deleted = failed = 0
+    began = monotonic()
     for call in left_behind:
+        if monotonic() - began >= SWEEP_SECONDS:
+            break
         if close_media_room(call):
             deleted += 1
             continue
@@ -124,5 +194,6 @@ __all__ = [
     "close_after_commit",
     "close_if_rejoined",
     "close_media_room",
+    "left_to_the_sweep",
     "sweep_media_rooms",
 ]

@@ -9,8 +9,10 @@ the media server report within seconds.
 The record is one row (:class:`~stapel_video.models.WebhookHealth`), not a cache
 entry: every worker has to see it, and a per-process cache is a common default.
 An accepted webhook costs one read by primary key, and a write only when it
-answers a waiting grant or the row is a few seconds old. Rejected ones are
-counted exactly. Everything is written after the surrounding transaction commits,
+answers a waiting grant or the row is a few seconds old. Anybody can post a
+rejected one, so those are counted in memory and written at most once in ten seconds
+and process; what a process had not written when it stopped is missing from the
+count. Everything is written after the surrounding transaction commits,
 and a failure is logged and never reaches the webhook or the join. A webhook
 whose handler rolled its transaction back is therefore not counted as accepted.
 
@@ -23,6 +25,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from threading import Lock
+from time import monotonic
 
 from django.db import transaction
 from django.db.models import F
@@ -32,6 +36,12 @@ logger = logging.getLogger(__name__)
 
 #: How stale a timestamp may get before the next event rewrites it.
 _REFRESH = timedelta(seconds=5)
+
+#: Seconds between two writes of this process about rejected webhooks.
+_REJECTED_EVERY = 10
+_rejected_lock = Lock()
+#: Rejected and not written yet, and when this process last tried to write.
+_rejected, _rejected_tried = 0, None
 
 #: When this process last logged a silence (:func:`log_silence`).
 _last_logged = None
@@ -92,10 +102,32 @@ def record_accepted() -> None:
 def record_rejected() -> None:
     """A webhook arrived and was refused: a bad signature or a malformed body."""
     def _record():
-        _row()
-        _write(last_rejected_at=timezone.now(), rejected_count=F("rejected_count") + 1)
+        global _rejected, _rejected_tried
+
+        with _rejected_lock:
+            _rejected += 1
+            now = monotonic()
+            if _rejected_tried is not None and now - _rejected_tried < _REJECTED_EVERY:
+                return
+            count, _rejected, _rejected_tried = _rejected, 0, now
+        try:
+            _row()
+            _write(
+                last_rejected_at=timezone.now(),
+                rejected_count=F("rejected_count") + count,
+            )
+        except Exception:
+            with _rejected_lock:
+                _rejected += count
+            raise
 
     _after_commit(_record)
+
+
+def _forget_rejections() -> None:
+    global _rejected, _rejected_tried
+
+    _rejected, _rejected_tried = 0, None
 
 
 def record_grant() -> None:
@@ -149,11 +181,16 @@ def silence() -> Silence | None:
     )
     if row.last_rejected_at and row.last_rejected_at >= row.waiting_since:
         message += (
-            " Webhooks do arrive and are rejected: the media server signs them "
-            "with a different key than LIVEKIT_API_KEY / LIVEKIT_API_SECRET."
+            " Requests to the webhook address were rejected: either the media "
+            "server signs with a different key than LIVEKIT_API_KEY / "
+            "LIVEKIT_API_SECRET, or they are not from the media server and its own "
+            "do not arrive."
         )
     else:
-        message += " Check the webhook address in the media server's configuration."
+        message += (
+            " Since then none was rejected either, so nothing arrives: check the "
+            "webhook address in the media server's configuration."
+        )
     if video_settings.MEDIA_BOUNDARY == "webhook":
         return Silence("error", message + (
             " MEDIA_BOUNDARY is 'webhook', so removed participants are not kept out."

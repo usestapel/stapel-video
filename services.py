@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import uuid as _uuid
 
+from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
@@ -270,6 +271,7 @@ def _still_connected(room: Room, user) -> bool:
     """
     from .models import ParticipantSpan
     from .providers import MediaGrant, VideoProviderError
+    from .providers.base import is_person
 
     room_ref = room.provider_room_ref or room.join_code
     try:
@@ -279,7 +281,7 @@ def _still_connected(room: Room, user) -> bool:
             room_key=room_ref, user_id=str(user.pk), left_at__isnull=True
         ).exists()
     return any(
-        MediaGrant(
+        is_person(row) and MediaGrant(
             room=room_ref, identity=row["identity"], user_id=row.get("stated_user_id")
         ).belongs_to(user.pk)
         for row in roster
@@ -366,11 +368,16 @@ def remove_participant(room: Room, user_id) -> RoomParticipant | None:
     refused by the media boundary. Without one (``MEDIA_BOUNDARY``) the token they
     hold still opens the room until it expires.
 
-    Returns the row, or None if this person has none; they are disconnected either
-    way. A provider failure is raised, after the refusal was stored. Calling again
+    Somebody who has no row gets one that refuses them: they may be in the room with
+    a token the host minted. Returns the row, or None if there is no such user; they
+    are disconnected either way. A provider failure is raised, after the refusal was stored. Calling again
     is safe and repeats the disconnect. Undone by :func:`clear_denials`.
     """
-    participant = RoomParticipant.objects.filter(room=room, user_id=user_id).first()
+    participant = None
+    if get_user_model().objects.filter(pk=user_id).exists():
+        participant, _ = RoomParticipant.objects.get_or_create(
+            room=room, user_id=user_id, defaults={"status": ParticipantStatus.DENIED}
+        )
     if participant is not None:
         was_waiting = participant.status == ParticipantStatus.WAITING
         # Whatever the row says by now: a removal wins over a join.

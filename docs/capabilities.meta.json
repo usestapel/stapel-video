@@ -451,7 +451,7 @@
     },
     "remove_participant": {
       "kind": "gate_function",
-      "intent": "Remove a person from a room: stores the refusal (denied; a join does not undo it), then disconnects all their connections. The provider's own remove_participant only disconnects, and the media boundary keeps letting them in. The caller decides who may. Safe to repeat.",
+      "intent": "Remove a person from a room: stores the refusal (denied, also for somebody without a row; a join does not undo it), then disconnects all their connections. The provider's own remove_participant only disconnects, and the media boundary keeps letting them in. The caller decides who may. Safe to repeat.",
       "instead_of": [
         "stapel_video.providers.VideoProvider.remove_participant"
       ]

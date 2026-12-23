@@ -127,6 +127,12 @@ def _calls_of(user_id) -> list[dict]:
 
 def _serialize(rows: list[dict]) -> list[dict]:
     return [
-        {k: v.isoformat() if hasattr(v, "isoformat") else str(v) for k, v in row.items()}
+        {k: _plain(v) for k, v in row.items()}
         for row in rows
     ]
+
+
+def _plain(value):
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)

@@ -9,6 +9,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+import django
 import pytest
 from django.utils import timezone as dj_timezone
 
@@ -516,7 +517,10 @@ def test_no_verdict_is_neither_mailed_nor_logged_with_the_token(
     from django.utils.log import AdminEmailHandler
 
     settings.DEBUG = False
-    settings.ADMINS = ["ops@example.com"]
+    # Addresses since Django 6.0; (name, address) pairs before.
+    settings.ADMINS = (
+        ["ops@example.com"] if django.VERSION >= (6, 0) else [("Ops", "ops@example.com")]
+    )
     uri, headers = f"/rtc?access_token={token}", {}
     if broken == "resolver":
         _configure(settings, MEDIA_ADMISSION_RESOLVER=_raises)
@@ -541,7 +545,10 @@ def test_no_verdict_is_neither_mailed_nor_logged_with_the_token(
     assert [r for r in caplog.records if r.name.startswith("django")] == []
     signature = token.rpartition(".")[2]
     assert signature not in _everything_logged(caplog)
-    assert all(signature not in mail.body for mail in mailoutbox)
+    # The one line of this module, which shows that mail goes out here; Django's
+    # own report of the 503, with the request headers in it, does not.
+    (mail,) = mailoutbox
+    assert signature not in mail.subject + mail.body
 
 
 @pytest.mark.django_db(transaction=True)

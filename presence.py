@@ -148,8 +148,12 @@ def handle_participant_left(parsed: dict) -> None:
 
 
 def _room_and_participant(parsed: dict, event: str):
+    from .providers.base import is_person
+
     room = parsed.get("room") or {}
     participant = parsed.get("participant") or None
+    if not is_person(participant):
+        return "", None
     if not participant or not participant.get("connection_id"):
         logger.warning("%s webhook carried no identifiable participant", event)
         return "", None
@@ -434,6 +438,7 @@ def sweep_open_spans(*, now: datetime | None = None) -> dict:
     indistinguishable from one that stopped running.
     """
     from .providers import get_video_provider
+    from .providers.base import is_person
 
     now = _aware(now or _now())
     provider = get_video_provider()
@@ -473,7 +478,7 @@ def sweep_open_spans(*, now: datetime | None = None) -> dict:
         alive = {
             p["connection_id"]: p
             for p in (live or [])
-            if p.get("connection_id")
+            if p.get("connection_id") and is_person(p)
         }
         present = {name for each in alive for name in _spellings(each)}
         open_spans = list(

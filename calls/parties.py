@@ -39,6 +39,13 @@ def forget_party(user_id) -> int:
     return count
 
 
+def forget_deleted_user(sender, instance, **kwargs) -> None:
+    """``pre_delete`` of the user model: :func:`forget_party`, in the deletion's
+    transaction. ``on_delete`` cannot end a call: Django also asks it for a
+    deletion that is only previewed."""
+    forget_party(instance.pk)
+
+
 def carry_over(guest_id, survivor_id) -> int:
     """Move a merged-away guest's calls to the surviving account.
 
@@ -63,4 +70,4 @@ def carry_over(guest_id, survivor_id) -> int:
     ).update(callee_id=survivor_id)
 
 
-__all__ = ["carry_over", "end_live_calls", "forget_party"]
+__all__ = ["carry_over", "end_live_calls", "forget_deleted_user", "forget_party"]

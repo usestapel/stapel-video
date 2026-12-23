@@ -440,7 +440,16 @@ def _told_apart(livekit_provider, user_id, *rows):
     return [p["identity"] for p in _mine(list(rows), user_id)]
 
 
-def test_a_neighbour_whose_id_begins_the_same_is_never_touched(livekit_provider):
+@pytest.fixture
+def text_ids(monkeypatch):
+    """User ids are free text, so one may be the beginning of another."""
+    from django.contrib.auth import get_user_model
+    from django.db import models
+
+    monkeypatch.setattr(get_user_model()._meta, "pk", models.CharField(max_length=64))
+
+
+def test_a_neighbour_whose_id_begins_the_same_is_never_touched(livekit_provider, text_ids):
     stated = [
         {"identity": "1_a", "metadata": '{"stapel_user_id": "1"}'},
         {"identity": "1_5_b", "metadata": '{"stapel_user_id": "1_5"}'},
@@ -452,6 +461,41 @@ def test_a_neighbour_whose_id_begins_the_same_is_never_touched(livekit_provider)
     assert _told_apart(livekit_provider, "1_5", *unstated) == ["1_5_b"]
 
 
-def test_a_connection_that_may_be_theirs_is_named_in_the_log(livekit_provider, caplog):
+def test_a_connection_that_may_be_theirs_is_named_in_the_log(
+    livekit_provider, text_ids, caplog
+):
     assert _told_apart(livekit_provider, "1", {"identity": "1_5_b"}) == []
     assert "1_5_b" in caplog.text
+
+
+@pytest.mark.parametrize("key", ["integer", "uuid"])
+def test_an_id_without_the_separator_cannot_be_the_start_of_another(
+    livekit_provider, monkeypatch, key
+):
+    """No user id contains ``_`` here, so the whole rest is the session."""
+    from django.contrib.auth import get_user_model
+    from django.db import models
+
+    field = {"integer": models.BigAutoField(), "uuid": models.UUIDField()}[key]
+    mine, other = {
+        "integer": ("1", "15"),
+        "uuid": ("6f1c1b9e-1f0a-4e0e-9a51-0d5a4b1f7c11", "6f1c1b9e-1f0a-4e0e-9a51-0d5a4b1f7c12"),
+    }[key]
+    monkeypatch.setattr(get_user_model()._meta, "pk", field)
+    rows = [
+        {"identity": f"{mine}_tab_1"}, {"identity": f"{mine}_5_b", "metadata": '{"a": ""}'},
+        {"identity": f"{other}_tab_1"}, {"identity": f"{other}_b"},
+    ]
+    assert _told_apart(livekit_provider, mine, *rows) == [f"{mine}_tab_1", f"{mine}_5_b"]
+
+
+def test_a_key_that_cannot_be_judged_is_left_alone(livekit_provider, monkeypatch):
+    from django.contrib.auth import get_user_model
+    from django.db import models
+
+    class Odd(models.Field):
+        def to_python(self, value):
+            raise RuntimeError
+
+    monkeypatch.setattr(get_user_model()._meta, "pk", Odd())
+    assert _told_apart(livekit_provider, "1", {"identity": "1_5_b"}) == []

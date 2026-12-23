@@ -261,7 +261,13 @@ def handle_user_merged(event):
                 dropped_admissions += 1
                 continue
             admission.user_id = into_user_id
-            admission.save(update_fields=["user"])
+            if str(admission.room.created_by_id) in (
+                str(from_user_id), str(into_user_id)
+            ):
+                admission.role = ParticipantRole.HOST
+                if admission.status == ParticipantStatus.DENIED:
+                    admission.status = ParticipantStatus.ADMITTED
+            admission.save(update_fields=["user", "role", "status"])
             survivor_room_ids.add(admission.room_id)
             moved_admissions += 1
 

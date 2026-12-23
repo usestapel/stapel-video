@@ -1582,3 +1582,19 @@ def test_w010_is_silent_where_no_call_can_be_placed(settings, monkeypatch, extra
         function_registry._providers.pop(name, None)
     assert [m.id for m in found] == (["stapel_video.W010"] if warns else [])
     assert all("0.36.1" in m.hint for m in found)
+
+
+@pytest.mark.parametrize("extra, told", [
+    ({}, True),
+    ({"CALL_RECONNECT_GRACE_SECONDS": 20}, False),
+    ({"CALL_AUTHORIZER": "stapel_video.calls.authorize.thread_participants"}, False),
+], ids=["calls without a grace", "with one", "no calls"])
+def test_i002_says_that_one_dropped_connection_ends_a_call(settings, extra, told):
+    from stapel_video.checks import check_a_dropped_connection_ends_a_call
+
+    settings.STAPEL_VIDEO = {
+        **settings.STAPEL_VIDEO, "CALL_PARTICIPANTS_FUNCTION": "", **extra,
+    }
+    found = check_a_dropped_connection_ends_a_call(None)
+    assert [m.id for m in found] == (["stapel_video.I002"] if told else [])
+    assert all(m.level < 30 for m in found)
