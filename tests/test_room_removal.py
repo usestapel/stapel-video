@@ -2,6 +2,8 @@
 from datetime import timedelta
 
 import pytest
+from django.db import IntegrityError
+from django.db.models import F
 from django.utils import timezone
 
 from stapel_video import services
@@ -194,6 +196,50 @@ def test_a_row_that_went_away_is_written_again(
     assert (row.user_id, row.status) == (other_user.pk, "denied")
     assert told is None  # the place they held went away by itself
     assert FakeProvider.removals == [(ROOM, str(other_user.pk))]
+
+
+def test_a_refusal_stamped_at_the_instant_of_its_row_is_not_a_removal(room, other_user):
+    """A coarse clock can give ``left_at`` and ``joined_at`` the same value: the
+    row is still only a refusal."""
+    assert services.remove_participant(room, other_user.pk) is None
+    RoomParticipant.objects.update(left_at=F("joined_at"))
+    assert services.remove_participant(room, other_user.pk) is None
+    assert not services.participants_queryset(room).exists()
+
+
+def _insert_fails_once(monkeypatch, meanwhile=lambda: None):
+    """The first ``get_or_create`` of a participant row raises ``IntegrityError``."""
+    original = RoomParticipant.objects.get_or_create
+    calls = []
+
+    def _failing(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            meanwhile()
+            raise IntegrityError("the account went")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(RoomParticipant.objects, "get_or_create", _failing)
+
+
+def test_a_refusal_whose_insert_failed_is_tried_again(
+    room, other_user, monkeypatch, django_capture_on_commit_callbacks
+):
+    _insert_fails_once(monkeypatch)
+    with django_capture_on_commit_callbacks(execute=True):
+        assert services.remove_participant(room, other_user.pk) is None
+    assert RoomParticipant.objects.get(room=room).status == ParticipantStatus.DENIED
+    assert FakeProvider.removals == [(ROOM, str(other_user.pk))]
+
+
+def test_an_account_that_goes_before_the_refusal_is_stored_is_no_success(
+    room, other_user, monkeypatch
+):
+    gone = other_user.pk
+    _insert_fails_once(monkeypatch, meanwhile=other_user.delete)
+    with pytest.raises(services.RemovalNotStored):
+        services.remove_participant(room, gone)
+    assert FakeProvider.removals == [(ROOM, str(gone))]
 
 
 @pytest.mark.parametrize("media_server_down", [False, True])

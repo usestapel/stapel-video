@@ -53,12 +53,18 @@ class RemovalNotStored(RuntimeError):
     """
 
 
-#: What gives somebody away inside a name: ``x@y``, seven digits or more with
-#: nothing but phone punctuation between them, a UUID with or without its dashes.
-_NOT_A_NAME = re.compile(
+#: What gives somebody away wherever it stands in a name: ``x@y``, a UUID with or
+#: without its dashes.
+_GIVES_AWAY = re.compile(
     r"\S@\S"
-    r"|\d(?:[\s().+/\u2010-\u2015-]*\d){6}"
     r"|[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+
+#: A whole name that is a phone number: seven digits or more with nothing but phone
+#: punctuation around and between them, with or without ``tel:``.
+_PHONE_NUMBER = re.compile(
+    r"(?:tel:)?[\s().+/\u2010-\u2015\u2212-]*(?:\d[\s().+/\u2010-\u2015\u2212-]*){7,}",
     re.IGNORECASE,
 )
 
@@ -66,12 +72,20 @@ _NOT_A_NAME = re.compile(
 def presentable_name(name, user_id) -> str:
     """*name* if it can be shown to others, or "".
 
-    A name goes into media tokens, lobby frames and pushes. One that contains an
-    e-mail address, a phone number or a UUID, or is the person's id, is none.
+    A name goes into media tokens, lobby frames and pushes. It is none when it
+    contains an e-mail address or a UUID, is the person's id, or as a whole is a
+    phone number. Digits beside letters are part of a name: "Unit 20251234
+    Support" and "Anna 89161234567" are kept as they are.
     """
     name = str(name or "").strip()
     plain = unicodedata.normalize("NFKC", name)
-    if _NOT_A_NAME.search(plain) or plain.casefold() == str(user_id).casefold():
+    # A copied number often comes wrapped in invisible direction marks.
+    visible = "".join(c for c in plain if unicodedata.category(c) != "Cf")
+    if (
+        _GIVES_AWAY.search(plain)
+        or _PHONE_NUMBER.fullmatch(visible)
+        or plain.casefold() == str(user_id).casefold()
+    ):
         return ""
     return name
 

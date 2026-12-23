@@ -117,6 +117,8 @@ def test_a_name_is_never_an_address_or_an_id(user, other_user, monkeypatch, full
 @pytest.mark.parametrize("name", [
     "Ada Lovelace", "\u0410\u043d\u043d\u0430-\u041c\u0430\u0440\u0438\u044f", "Ann @ Acme", "@ann", "R2-D2", "Louis XIV", "Agent 007",
     "Room 12, floor 3", "Ann (2nd)", "Facade Decade",
+    "Unit 20251234 Support", "Anna 89161234567", "Ann +44 20 7946 0958",
+    "Ann \u0661\u0662\u0663\u0664\u0665\u0666\u0667", "123-456",
 ])
 def test_an_ordinary_name_is_shown(name):
     from stapel_video.services import presentable_name
@@ -127,7 +129,9 @@ def test_an_ordinary_name_is_shown(name):
 @pytest.mark.parametrize("name", [
     None, "  ", "a@b.io", "Ann <a@b.io>", "Ann a@b.io", "mailto:a@b.io", "ann@localhost",
     "ann\uff20example.com", '"a b"@c.io',
-    "+7 916 123-45-67", "+15550100123", "(555) 010-0123", "555.010.0123", "Ann +44 20 7946 0958",
+    "+7 916 123-45-67", "+15550100123", "(555) 010-0123", "555.010.0123", "+44 (0)20 7946 0958",
+    "1234567", "+7/916/123\u201345\u201367", "\uff0b\uff17\uff19\uff11\uff16\uff11\uff12\uff13", "tel:+1-555-010-0123",
+    "\u202a+7 916 123-45-67\u202c",
     "\u0661\u0662\u0663\u0664\u0665\u0666\u0667",
     "3fa85f64-5717-4562-b3fc-2c963f66afa6", "3FA85F64-5717-4562-B3FC-2C963F66AFA6",
     "3fa85f6457174562b3fc2c963f66afa6", "{3fa85f64-5717-4562-b3fc-2c963f66afa6}",

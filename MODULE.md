@@ -419,8 +419,9 @@ are what the copy of the two pushes can use.
 **`caller_name` can be empty**, and the copy has to read well then ("Incoming call"
 rather than a sentence that starts with the name). What people are called, here, in the lobby's `user_name` and on
 the media token, is `get_full_name()` of the host's user model, which is the seam for
-another source of names. Where it gives nothing, or something with an e-mail address, a
-phone number or a UUID in it, or the bare user id, the name is `""`. The `display_name` of
+another source of names. Where it gives nothing, something with an e-mail address or a
+UUID in it, a phone number and nothing else, or the bare user id, the name is `""`. Digits
+beside letters are kept ("Unit 20251234 Support"), a number written after a name included. The `display_name` of
 `profile.changed` goes through the same rule (`services.presentable_name`) before it is
 pushed into a live room. `caller_id` stays in the variables for the client; it is not text.
 
@@ -584,7 +585,8 @@ nginx, with `http_auth_request_module`:
 
 ```nginx
 location /rtc {
-    if ($request_method = HEAD) { return 200; }   # the client's "am I online" probe
+    # the client's "am I online" probe
+    if ($request_method = HEAD) { add_header Access-Control-Allow-Origin "*" always; return 200; }
     limit_except GET { deny all; }        # a token in a form body is not checked
     auth_request /_media_admission;
     proxy_pass http://127.0.0.1:7880;
@@ -610,6 +612,28 @@ location = /_media_admission {
     error_log /dev/null crit;             # so is a failed subrequest
 }
 ```
+
+The `HEAD` rule must sit on the path of `LIVEKIT_CLIENT_URL` itself, and `location /rtc`
+sees the probe only when that path begins with `/rtc`. A bare-host URL
+(`wss://media.example.com`) sends the probe to `/`, which needs a location of its own
+that passes nothing on (with a path in the URL, name that path instead):
+
+```nginx
+location = / {
+    if ($request_method = HEAD) { add_header Access-Control-Allow-Origin "*" always; return 200; }
+    return 404;
+}
+```
+
+On a host that serves the page itself at `/`, leave that location to the page: its
+answer to `HEAD /` serves the probe. A page on the same origin does not need the
+`Access-Control-Allow-Origin` header, and it does no harm there.
+
+`error_log /dev/null crit;` has a cost: for these locations nginx no longer logs
+failures to connect to the upstream, `limit_except` refusals or "auth request
+unexpected status", so watch the logs of the admission endpoint and of the media server
+instead. The line was verified on a live nginx: without it a failed request left one to
+three lines carrying the token, with it none.
 
 - **Expose nothing else of the media server.** The proxy forwards the signalling
   path that goes through `auth_request`, and no other: the media server's HTTP port
@@ -637,9 +661,9 @@ location = /_media_admission {
 
   The client's reachability probe is a `HEAD` to the URL given in `LIVEKIT_CLIENT_URL`
   itself, not to the signalling path: the proxy must answer `HEAD` at the path of
-  `LIVEKIT_CLIENT_URL`, with an `Access-Control-Allow-Origin` header if the page is on
-  another origin; without it the client skips its immediate reconnect when the network
-  returns. Answering it is safe: nothing
+  `LIVEKIT_CLIENT_URL`, with an `Access-Control-Allow-Origin` header for a page on
+  another origin, as the blocks above send it; without it the client skips its immediate
+  reconnect when the network returns. Answering it is safe: nothing
   reaches the media server, and the answer says nothing about the token. The two lines
   do not collide: nginx counts HEAD as GET in `limit_except`, and answers it before.
 - **`X-Original-Method` is mandatory.** `auth_request` always asks with GET, so without

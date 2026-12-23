@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+Access control is unchanged.
+
+### Fixed
+
+- **MODULE.md § 4h: the nginx recipe answered the reachability probe without
+  `Access-Control-Allow-Origin`.** Copied as written, it failed for a page on another
+  origin: `fetch` reports "Failed to fetch" and the client skips its immediate
+  reconnect. **If you copied it, add the header** to your `HEAD` answer. The recipe
+  now also shows the location a bare-host `LIVEKIT_CLIENT_URL` needs (`/`), and says
+  what `error_log /dev/null crit;` costs.
+- **`services.presentable_name` blanked names with seven or more digits in them**,
+  such as "Unit 20251234 Support". A phone number is now suppressed only when it is
+  the whole name, so a number written after a name ("Ann +44 20 7946 0958") is shown.
+  E-mail addresses and UUIDs are still suppressed wherever they stand. This decides
+  only what is displayed.
+
 ## [0.16.0] — 2026-12-23
 
 ### Upgrade

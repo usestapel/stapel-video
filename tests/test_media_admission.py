@@ -676,12 +676,26 @@ def _documented(location):
     return [line.partition(" #")[0].strip() for line in lines]
 
 
+#: Without the header a page on another origin cannot read the probe's answer.
+_PROBE = (
+    'if ($request_method = HEAD) '
+    '{ add_header Access-Control-Allow-Origin "*" always; return 200; }'
+)
+
+
+def test_the_documented_proxy_answers_head_at_the_root_and_passes_nothing_on():
+    """A bare-host ``LIVEKIT_CLIENT_URL`` is probed at ``/``."""
+    assert [line for line in _documented("location = /") if line not in ("", "}")] == [
+        _PROBE, "return 404;",
+    ]
+
+
 def test_the_documented_proxy_answers_head_and_checks_get():
     signalling = _documented("location /rtc")
     # HEAD, with or without a token: 200 from the proxy, by the only rule that
     # answers anything itself.
     assert [line for line in signalling if "return" in line or line.startswith("if")] == [
-        "if ($request_method = HEAD) { return 200; }"
+        _PROBE
     ]
     # GET goes to the check, and any other method is refused before it.
     assert "auth_request /_media_admission;" in signalling
