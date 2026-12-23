@@ -593,6 +593,7 @@ location /rtc {
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 3600s;
     access_log off;                       # the query holds the token
+    error_log /dev/null crit;             # a failed request is logged with its query
 }
 
 location = /_media_admission {
@@ -606,6 +607,7 @@ location = /_media_admission {
     proxy_set_header X-Original-Authorization $http_authorization;
     proxy_set_header X-Original-Method $request_method;
     proxy_set_header Authorization "";
+    error_log /dev/null crit;             # so is a failed subrequest
 }
 ```
 
@@ -633,24 +635,33 @@ location = /_media_admission {
   | HEAD | 200 from the proxy, not checked and not passed on |
   | any other | 403 |
 
-  The browser client sends `HEAD /rtc` when the network comes back, and does not
-  reconnect its signalling after anything but a 2xx. Answering it is safe: nothing
+  The client's reachability probe is a `HEAD` to the URL given in `LIVEKIT_CLIENT_URL`
+  itself, not to the signalling path: the proxy must answer `HEAD` at the path of
+  `LIVEKIT_CLIENT_URL`, with an `Access-Control-Allow-Origin` header if the page is on
+  another origin; without it the client skips its immediate reconnect when the network
+  returns. Answering it is safe: nothing
   reaches the media server, and the answer says nothing about the token. The two lines
   do not collide: nginx counts HEAD as GET in `limit_except`, and answers it before.
 - **`X-Original-Method` is mandatory.** `auth_request` always asks with GET, so without
   the header the endpoint cannot tell a POST from a GET. It answers 503 then and logs
   why, and nobody gets in. With it, any method but GET is a 403. `limit_except` is a
-  second layer and does not replace the header.
+  second layer and does not replace the header. The proxy must overwrite the header with
+  its own `$request_method`: one that merely fails to set it passes a client's own copy
+  through, and the check then trusts the client.
 - **Keep the join URL out of the logs.** It carries the token, and nginx's default access
   log stores the whole request line. Turn it off for this location, as above, or use a
   `log_format` with `$uri` and without `$request`, `$request_uri` and `$args`. The same
-  goes for a load balancer in front. nginx's error log also quotes the request line of
-  a request that failed, and cannot leave it out: restrict who reads it.
+  goes for a load balancer in front. `access_log off` is not enough: nginx's error log
+  also quotes the request line of a request that failed, token included, and cannot
+  leave it out. So both locations above send their error log nowhere. Error logs written
+  so far may already hold tokens, which live 3600 seconds unless configured otherwise:
+  delete or redact those lines, and restrict who reads the logs.
 - A rate limit on this path (`limit_req`) has to key on the real client address, not on
   that of a load balancer in front. Many people share one address behind a NAT, so allow
   a burst of the people expected there times the two requests of one connection attempt.
 
-The check has been run behind nginx 1.31 with LiveKit 1.10.0. The commands below prove
+The check was run behind nginx 1.31 with LiveKit 1.10.0 on a release candidate, before
+its final commits, which do not touch the proxy or webhooks. The commands below prove
 your own setup.
 
 **Prove that it is asked.** Through the public address, with a token that is none:
@@ -679,7 +690,8 @@ proxy sends `X-Original-URI` (the raw request target, with its query),
 `X-Original-Authorization` and `X-Original-Method`, and gets an empty 204 (let in), 403 (refuse) or 503
 (no verdict). A web client stops retrying on a 403, so everything that could not
 be found out is 503. A request that presents no token is refused without a query
-or a log line.
+or a log line. A request without the method header is answered 503 and logged as one
+ERROR per ten minutes per process; anyone can cause that line.
 
 **The proxy must send all three headers.** The third is `X-Original-Method` (above). The media server reads the token from
 `Authorization` before the one in the query, so a proxy that leaves

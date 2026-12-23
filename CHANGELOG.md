@@ -33,10 +33,16 @@ a removal or the end of a call keeps full media access until it expires.
    server's signalling port is closed to the outside, and all three `X-Original-*`
    headers are forwarded. **A host with its own rooms** sets `MEDIA_ADMISSION_RESOLVER`
    first. The proxy also has to
-   - answer `HEAD` on the signalling path with 200 itself, or browsers do not reconnect
-     after a short loss of the network;
-   - forward `X-Original-Method`. **A proxy already wired to the endpoint without it gets
-     503, and nobody new gets in, until it does.** Refusing other methods with
+   - answer `HEAD` at the path of `LIVEKIT_CLIENT_URL` with 200 itself. The client's
+     reachability probe goes to that URL, not to the signalling path. Add an
+     `Access-Control-Allow-Origin` header if the page is on another origin. Without the
+     answer the client skips its immediate reconnect when the network returns;
+   - forward `X-Original-Method`. The proxy must **overwrite** it with its own
+     `$request_method`: `proxy_set_header X-Original-Method $request_method;`. A proxy
+     that merely fails to set it passes a client's own copy through, and the check then
+     trusts the client (measured). **A proxy already wired to the endpoint that does not
+     overwrite it gets 503 only for requests without the header, so "nobody new gets in"
+     holds only for clients that do not send it.** Refusing other methods with
      `limit_except` is a second layer and no replacement;
    - keep the join URL out of its access log.
      **Logs written so far hold join tokens**, in the query string of `/rtc` requests
@@ -44,6 +50,11 @@ a removal or the end of a call keeps full media access until it expires.
      for a room and `CALL_TOKEN_TTL_SECONDS` for a call after it was issued, 3600 seconds
      each unless configured otherwise. It also shows the user id and name for as long as
      the log exists. Delete or redact those lines, in backups and log collectors too;
+   - keep the join URL out of its error log as well: `access_log off` is not enough. A
+     request that fails there is written with its request line, token included. For
+     nginx, `error_log /dev/null crit;` in both locations of MODULE.md § 4h. Existing
+     error logs may already hold tokens, with the same lifetimes (3600 seconds by
+     default): delete or redact those lines too;
    - accept a request line of 4 KB and more, and pass it on in a header.
 6. **Only then set `MEDIA_BOUNDARY=proxy`.**
 
@@ -205,6 +216,9 @@ All of these apply at default settings.
   away meanwhile and no refusal could be stored: the account was deleted, or merged in
   the topology above. They are disconnected and may return; read the participants again
   and repeat it.
+- **Two account merges in a chain, handled at the same time, can leave a row under the
+  middle account.** A removal may then report success while another account of the same
+  person stays admitted. Handle the merges of one person serially.
 - A deactivated account (`is_active=False`) with a valid media token is let in by the
   admission check until the token expires. Remove them from the room.
 - A long number that is no phone number, or a name with a full date in it, is not shown
